@@ -1,0 +1,3 @@
+[submodule "reactos"]
+	path = reactos
+	url = git@github.com:Kreijstal/reactos.git

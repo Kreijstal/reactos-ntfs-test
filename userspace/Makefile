@@ -1,4 +1,4 @@
-REACTOS_DIR ?= ../../reactos
+REACTOS_DIR ?= ../reactos
 NTFS_SRC = $(REACTOS_DIR)/drivers/filesystems/ntfs
 
 CC = gcc
@@ -27,12 +27,6 @@ all: $(TARGET)
 # Patched copy - remove DRIVER_DISPATCH forward decls
 stubs/ntfs.h: $(NTFS_SRC)/ntfs.h
 	sed '/^DRIVER_DISPATCH \|^DRIVER_INITIALIZE \|^FAST_IO_/d' $< > $@
-
-# Patched copies of driver .c files that #include "ntfs.h" (quotes = search own dir first)
-# We symlink them so #include "ntfs.h" finds stubs/ntfs.h
-PATCHED_SRCS = $(patsubst $(NTFS_SRC)/%.c,stubs/%.c,$(NTFS_SRCS))
-stubs/%.c: $(NTFS_SRC)/%.c
-	ln -sf $(abspath $<) $@
 
 $(TARGET): ntfs_test.c ntfs_mock.h stubs/ntfs.h
 	$(CC) $(CFLAGS) -o $@ ntfs_test.c
