@@ -1,0 +1,7 @@
+test_images/
+test_results/
+serial*.log
+*.exe
+*.img
+userspace/ntfs_test
+userspace/stubs/ntfs.h
