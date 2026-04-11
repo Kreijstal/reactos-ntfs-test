@@ -80,6 +80,7 @@ typedef intptr_t  LONG_PTR;
 #define STATUS_BUFFER_TOO_SMALL     ((NTSTATUS)0xC0000023)
 #define STATUS_CANT_WAIT            ((NTSTATUS)0xC00000D8)
 #define STATUS_DISK_CORRUPT_ERROR     ((NTSTATUS)0xC0000032)
+#define STATUS_DISK_FULL              ((NTSTATUS)0xC000007F)
 #define STATUS_FILE_CORRUPT_ERROR    ((NTSTATUS)0xC0000102)
 #define STATUS_OBJECT_NAME_INVALID   ((NTSTATUS)0xC0000033)
 #define STATUS_OBJECT_PATH_NOT_FOUND ((NTSTATUS)0xC000003A)
@@ -313,12 +314,70 @@ static inline void FsRtlInitializeLargeMcb(PLARGE_MCB Mcb, int PoolType)
 
 static inline BOOLEAN FsRtlAddLargeMcbEntry(PLARGE_MCB M, LONGLONG Vbn, LONGLONG Lbn, LONGLONG Count)
 {
-    if (M->Count < 1024) {
-        M->Entries[M->Count].Vbn = Vbn;
-        M->Entries[M->Count].Lbn = Lbn;
-        M->Entries[M->Count].Count = Count;
-        M->Count++;
+    /* The kernel's FsRtlAddLargeMcbEntry keeps entries sorted by Vbn and
+     * coalesces adjacent runs. The earlier mock just appended every entry,
+     * which caused two separate bugs:
+     *   - bloat: 159 separate 1-cluster runs instead of one merged run,
+     *     overflowing attribute slots in test_btree_split.
+     *   - out-of-order entries: a hole-fill that splices a low-Vbn entry
+     *     into the middle of an existing MCB would land at the END,
+     *     re-introducing a sparse "gap" on re-encode and causing
+     *     WriteAttribute to loop forever.
+     * Reproduce the kernel: insert sorted by Vbn, coalesce on either side. */
+    ULONG ins, i;
+
+    /* Find the insertion position (first entry with Vbn > new Vbn). */
+    for (ins = 0; ins < M->Count; ins++) {
+        if (M->Entries[ins].Vbn > Vbn)
+            break;
     }
+
+    /* Coalesce with the previous entry if it abuts the new one. */
+    if (ins > 0) {
+        ULONG p = ins - 1;
+        if (M->Entries[p].Vbn + M->Entries[p].Count == Vbn &&
+            M->Entries[p].Lbn != -1 && Lbn != -1 &&
+            M->Entries[p].Lbn + M->Entries[p].Count == Lbn)
+        {
+            M->Entries[p].Count += Count;
+            /* And see if we can also absorb the next entry. */
+            if (ins < M->Count &&
+                M->Entries[p].Vbn + M->Entries[p].Count == M->Entries[ins].Vbn &&
+                M->Entries[ins].Lbn != -1 &&
+                M->Entries[p].Lbn + M->Entries[p].Count == M->Entries[ins].Lbn)
+            {
+                M->Entries[p].Count += M->Entries[ins].Count;
+                for (i = ins; i + 1 < M->Count; i++)
+                    M->Entries[i] = M->Entries[i + 1];
+                M->Count--;
+            }
+            return TRUE;
+        }
+    }
+
+    /* Coalesce with the next entry if the new one abuts it. */
+    if (ins < M->Count) {
+        if (Vbn + Count == M->Entries[ins].Vbn &&
+            Lbn != -1 && M->Entries[ins].Lbn != -1 &&
+            Lbn + Count == M->Entries[ins].Lbn)
+        {
+            M->Entries[ins].Vbn = Vbn;
+            M->Entries[ins].Lbn = Lbn;
+            M->Entries[ins].Count += Count;
+            return TRUE;
+        }
+    }
+
+    if (M->Count >= 1024)
+        return TRUE;
+
+    /* Make room and insert at position 'ins'. */
+    for (i = M->Count; i > ins; i--)
+        M->Entries[i] = M->Entries[i - 1];
+    M->Entries[ins].Vbn = Vbn;
+    M->Entries[ins].Lbn = Lbn;
+    M->Entries[ins].Count = Count;
+    M->Count++;
     return TRUE;
 }
 

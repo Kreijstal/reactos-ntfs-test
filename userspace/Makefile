@@ -53,6 +53,13 @@ TEST_BTREE_SPLIT = test_btree_split
 test_btree_split: test_btree_split.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
 	$(CC) $(CFLAGS) -o $@ test_btree_split.c $(NTFS_SRCS)
 
+# Sparse-write hole-fill test (Phase 3.1).  Builds a synthetic sparse $DATA
+# attribute, calls WriteAttribute into the hole, and verifies the data
+# round-trips through ReadAttribute after the splice.
+TEST_SPARSE_WRITE = test_sparse_write
+test_sparse_write: test_sparse_write.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
+	$(CC) $(CFLAGS) -O0 -o $@ test_sparse_write.c $(NTFS_SRCS)
+
 # $ATTRIBUTE_LIST migration test (Phase 4A/B/C).  Builds a synthetic file
 # record holding one non-resident attribute and calls MigrateAttributeToList
 # directly, then re-reads both base and child to verify on-disk persistence.
@@ -65,6 +72,10 @@ test-btree-inmem: test_btree_inmem
 
 test-btree-split: test_btree_split
 	./test_btree_split
+
+test-sparse-write: test_sparse_write
+	rm -f /tmp/test_sparse.img
+	./test_sparse_write
 
 test-attribute-list-migrate: test_attribute_list_migrate
 	rm -f /tmp/test_attribute_list_migrate.img
@@ -102,7 +113,8 @@ run-format-copy: test-format-copy
 
 clean:
 	rm -f $(TARGET) $(TEST_RESIDENT) $(TEST_FMTCOPY) $(TEST_FMTCOPY)_asan \
-	      $(TEST_BTREE_INMEM) $(TEST_BTREE_SPLIT) $(TEST_ATTRLIST_MIGRATE) *.o
+	      $(TEST_BTREE_INMEM) $(TEST_BTREE_SPLIT) $(TEST_SPARSE_WRITE) \
+	      $(TEST_ATTRLIST_MIGRATE) *.o
 
 # Create a test NTFS image
 test-image:
@@ -114,4 +126,4 @@ test: $(TARGET) test-image
 	./$(TARGET) test.img
 
 .PHONY: all full clean test test-image test-format-copy test-format-copy-asan run-format-copy \
-        test-btree-inmem test-btree-split test-attribute-list-migrate
+        test-btree-inmem test-btree-split test-sparse-write test-attribute-list-migrate

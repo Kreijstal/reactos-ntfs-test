@@ -300,7 +300,11 @@ int main(int argc, char *argv[])
         ULONGLONG foundMft = 0;
         Status = NtfsFindMftRecord(&Vcb, 5, &searchName, &firstEntry, FALSE, FALSE, &foundMft);
         if (!NT_SUCCESS(Status)) {
-            printf("  LOOKUP FAIL [%d]: status=0x%x\n", i, (unsigned)Status);
+            char ascii_name[40];
+            int k;
+            for (k = 0; names[i][k] && k < 39; k++) ascii_name[k] = (char)names[i][k];
+            ascii_name[k] = 0;
+            printf("  LOOKUP FAIL [%d] name=%s status=0x%x\n", i, ascii_name, (unsigned)Status);
             lookup_failures++;
         }
     }
