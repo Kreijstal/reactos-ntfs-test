@@ -552,6 +552,149 @@ out:
     return rc;
 }
 
+/* ---- Coalesce test ---- */
+
+/* Migrate an attribute, then call CoalesceAttributeFromList to bring it back.
+ * Verifies the base record loses its $ATTRIBUTE_LIST and regains the original
+ * attribute, and the on-disk encoding round-trips. */
+static int
+RunCoalesceTest(PDEVICE_EXTENSION Vcb, const char *Description,
+                ULONG AttrType, const WCHAR *Name, USHORT NameLen)
+{
+    NTSTATUS Status;
+    PFILE_RECORD_HEADER FR = NULL;
+    PFILE_RECORD_HEADER ChildRec = NULL;
+    PNTFS_ATTR_CONTEXT AttrCtx = NULL;
+    ULONG AttrOffset = 0;
+    ULONG NewAttrOffset = 0;
+    ULONG First = 0, Got = 0;
+    ULONGLONG Lcn;
+    ULONG Mft = NTFS_FILE_FIRST_USER_FILE;
+    int rc = 1;
+
+    printf("\n=== %s ===\n", Description);
+
+    Status = NtfsAllocateClusters(Vcb, 200, 1, &First, &Got);
+    if (!NT_SUCCESS(Status) || Got != 1) {
+        fprintf(stderr, "  NtfsAllocateClusters failed 0x%x\n", (unsigned)Status);
+        return 1;
+    }
+    Lcn = First;
+
+    Status = WriteSyntheticRecord(Vcb, Mft, AttrType, Name, NameLen, Lcn, 1);
+    if (!NT_SUCCESS(Status)) {
+        fprintf(stderr, "  WriteSyntheticRecord failed 0x%x\n", (unsigned)Status);
+        return 1;
+    }
+
+    /* Migrate first. */
+    FR = ExAllocateFromNPagedLookasideList(&Vcb->FileRecLookasideList);
+    Status = ReadFileRecord(Vcb, Mft, FR);
+    if (!NT_SUCCESS(Status)) goto out;
+
+    Status = FindAttribute(Vcb, FR, AttrType, NameLen ? Name : L"", NameLen, &AttrCtx, &AttrOffset);
+    if (!NT_SUCCESS(Status)) goto out;
+
+    Status = MigrateAttributeToList(Vcb, FR, AttrCtx, AttrOffset, &ChildRec, &NewAttrOffset);
+    if (!NT_SUCCESS(Status)) {
+        fprintf(stderr, "  migrate (precondition) failed 0x%x\n", (unsigned)Status);
+        goto out;
+    }
+    printf("  migrated to child MFT=%llu\n", (unsigned long long)ChildRec->MFTRecordNumber);
+    /* The migration persists base; release in-memory contexts. */
+    ReleaseAttributeContext(AttrCtx); AttrCtx = NULL;
+    ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, ChildRec); ChildRec = NULL;
+    ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, FR); FR = NULL;
+
+    /* Re-read the base record from disk (the post-migration on-disk state). */
+    FR = ExAllocateFromNPagedLookasideList(&Vcb->FileRecLookasideList);
+    Status = ReadFileRecord(Vcb, Mft, FR);
+    if (!NT_SUCCESS(Status)) goto out;
+
+    /* Sanity: base should NOT have the attribute and SHOULD have $ATTRIBUTE_LIST. */
+    if (RecordHasAttributeType(FR, AttrType, Name, NameLen)) {
+        fprintf(stderr, "  precondition FAIL: base still has attribute after migrate\n");
+        goto out;
+    }
+    if (FindAttributeListOffset(FR) == 0) {
+        fprintf(stderr, "  precondition FAIL: base has no $ATTRIBUTE_LIST after migrate\n");
+        goto out;
+    }
+    printf("  pre-coalesce: base has $ATTRIBUTE_LIST and no native attribute\n");
+
+    /* THE call. */
+    Status = CoalesceAttributeFromList(Vcb, FR, AttrType, NameLen ? Name : L"", NameLen);
+    if (!NT_SUCCESS(Status)) {
+        fprintf(stderr, "  FAIL: CoalesceAttributeFromList returned 0x%x\n", (unsigned)Status);
+        goto out;
+    }
+    printf("  CoalesceAttributeFromList returned STATUS_SUCCESS\n");
+
+    /* In-memory verification: $ATTRIBUTE_LIST gone, attribute back. */
+    if (FindAttributeListOffset(FR) != 0) {
+        fprintf(stderr, "  FAIL: base still has $ATTRIBUTE_LIST (expected to be removed since only one entry existed)\n");
+        goto out;
+    }
+    if (!RecordHasAttributeType(FR, AttrType, Name, NameLen)) {
+        fprintf(stderr, "  FAIL: base record does not contain coalesced attribute type 0x%x\n", AttrType);
+        goto out;
+    }
+    printf("  in-memory: $ATTRIBUTE_LIST removed, attribute restored OK\n");
+
+    /* On-disk verification: re-read the base. */
+    {
+        PFILE_RECORD_HEADER BaseDisk = ExAllocateFromNPagedLookasideList(&Vcb->FileRecLookasideList);
+        Status = ReadFileRecord(Vcb, Mft, BaseDisk);
+        if (!NT_SUCCESS(Status)) {
+            fprintf(stderr, "  FAIL: ReadFileRecord(base) post-coalesce: 0x%x\n", (unsigned)Status);
+            ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk);
+            goto out;
+        }
+        if (FindAttributeListOffset(BaseDisk) != 0) {
+            fprintf(stderr, "  FAIL: on-disk base still has $ATTRIBUTE_LIST\n");
+            ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk);
+            goto out;
+        }
+        if (!RecordHasAttributeType(BaseDisk, AttrType, Name, NameLen)) {
+            fprintf(stderr, "  FAIL: on-disk base missing coalesced attribute\n");
+            ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk);
+            goto out;
+        }
+        printf("  on-disk: base round-trip OK (child MFT slot orphaned — expected, see CoalesceAttributeFromList remarks)\n");
+        ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk);
+    }
+
+    /* Bonus: confirm FindAttribute on the coalesced base resolves the attribute
+     * directly (no $ATTRIBUTE_LIST indirection needed). */
+    {
+        PFILE_RECORD_HEADER BaseDisk = ExAllocateFromNPagedLookasideList(&Vcb->FileRecLookasideList);
+        PNTFS_ATTR_CONTEXT VerifyCtx = NULL;
+        ULONG VerifyOffset = 0;
+        Status = ReadFileRecord(Vcb, Mft, BaseDisk);
+        if (!NT_SUCCESS(Status)) goto verify_out;
+        Status = FindAttribute(Vcb, BaseDisk, AttrType, NameLen ? Name : L"", NameLen, &VerifyCtx, &VerifyOffset);
+        if (!NT_SUCCESS(Status)) {
+            fprintf(stderr, "  FAIL: FindAttribute on coalesced base returned 0x%x\n", (unsigned)Status);
+            goto verify_out;
+        }
+        printf("  FindAttribute round-trip: attr at offset 0x%x in base MFT %llu\n",
+               VerifyOffset, (unsigned long long)VerifyCtx->FileMFTIndex);
+verify_out:
+        if (VerifyCtx) ReleaseAttributeContext(VerifyCtx);
+        ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk);
+        if (!NT_SUCCESS(Status)) goto out;
+    }
+
+    printf("  PASS: %s\n", Description);
+    rc = 0;
+
+out:
+    if (AttrCtx) ReleaseAttributeContext(AttrCtx);
+    if (FR) ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, FR);
+    if (ChildRec) ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, ChildRec);
+    return rc;
+}
+
 /* ---- Image setup helper ---- */
 
 static NTSTATUS
@@ -655,6 +798,28 @@ int main(int argc, char *argv[])
         }
         failures += RunMigrationTest(&Vcb, "Phase C2: non-resident $BITMAP (named '$I30')",
                                      AttributeBitmap, I30, 4);
+    }
+
+    /* Coalesce — reverse of Phase A.  Migrate, then call CoalesceAttributeFromList
+     * and verify the attribute is restored to the base record and the
+     * $ATTRIBUTE_LIST is removed.  This exercises the "shrink back to base" path
+     * the issue tracker labelled as needing $LogFile. The harness validates the
+     * algorithm; production crash safety is a separate problem. */
+    if (ResetImage(&Vcb, imgpath) != STATUS_SUCCESS) {
+        fprintf(stderr, "ResetImage failed\n"); return 1;
+    }
+    failures += RunCoalesceTest(&Vcb, "Coalesce: non-resident unnamed $DATA back to base",
+                                AttributeData, L"", 0);
+
+    /* Coalesce a named $DATA stream — same path with NameLength != 0 to catch
+     * any byte-counting bugs that wouldn't trip on the unnamed case. */
+    {
+        const WCHAR Stream[] = {'S','t','r','e','a','m','1'};
+        if (ResetImage(&Vcb, imgpath) != STATUS_SUCCESS) {
+            fprintf(stderr, "ResetImage failed\n"); return 1;
+        }
+        failures += RunCoalesceTest(&Vcb, "Coalesce: named non-resident $DATA back to base",
+                                    AttributeData, Stream, 7);
     }
 
     if (g_disk_fd >= 0) close(g_disk_fd);
