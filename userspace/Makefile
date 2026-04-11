@@ -53,11 +53,22 @@ TEST_BTREE_SPLIT = test_btree_split
 test_btree_split: test_btree_split.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
 	$(CC) $(CFLAGS) -o $@ test_btree_split.c $(NTFS_SRCS)
 
+# $ATTRIBUTE_LIST migration test (Phase 4A/B/C).  Builds a synthetic file
+# record holding one non-resident attribute and calls MigrateAttributeToList
+# directly, then re-reads both base and child to verify on-disk persistence.
+TEST_ATTRLIST_MIGRATE = test_attribute_list_migrate
+test_attribute_list_migrate: test_attribute_list_migrate.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
+	$(CC) $(CFLAGS) -O0 -o $@ test_attribute_list_migrate.c $(NTFS_SRCS)
+
 test-btree-inmem: test_btree_inmem
 	./test_btree_inmem
 
 test-btree-split: test_btree_split
 	./test_btree_split
+
+test-attribute-list-migrate: test_attribute_list_migrate
+	rm -f /tmp/test_attribute_list_migrate.img
+	./test_attribute_list_migrate
 
 # mkntfs portable formatter sources (compiled WITHOUT the mock header)
 MKNTFS_DIR = $(REACTOS_DIR)/sdk/lib/fslib/ntfslib
@@ -91,7 +102,7 @@ run-format-copy: test-format-copy
 
 clean:
 	rm -f $(TARGET) $(TEST_RESIDENT) $(TEST_FMTCOPY) $(TEST_FMTCOPY)_asan \
-	      $(TEST_BTREE_INMEM) $(TEST_BTREE_SPLIT) *.o
+	      $(TEST_BTREE_INMEM) $(TEST_BTREE_SPLIT) $(TEST_ATTRLIST_MIGRATE) *.o
 
 # Create a test NTFS image
 test-image:
@@ -103,4 +114,4 @@ test: $(TARGET) test-image
 	./$(TARGET) test.img
 
 .PHONY: all full clean test test-image test-format-copy test-format-copy-asan run-format-copy \
-        test-btree-inmem test-btree-split
+        test-btree-inmem test-btree-split test-attribute-list-migrate
