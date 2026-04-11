@@ -695,6 +695,347 @@ out:
     return rc;
 }
 
+/* ---- Caller-wiring test ----
+ *
+ * Build a non-resident attribute whose Length leaves *no slack* in the
+ * mapping-pairs slot, then call SetNonResidentAttributeDataLength to grow
+ * it by one cluster. This must trigger AddRun -> MigrateAttributeToList
+ * because the new mapping pairs overflow the existing slot. Verifies that
+ * the production caller chain (not a direct MigrateAttributeToList call)
+ * still works for arbitrary attribute types — the same path AllocateIndexNode
+ * relies on for $INDEX_ALLOCATION / $BITMAP and finfo.c/rw.c rely on for
+ * named $DATA streams.
+ */
+/* Build a non-resident attribute with NumRuns fragmented 1-cluster runs:
+ *   VCN  0 -> LCN BaseLcn         (delta 0 -> BaseLcn, 1 byte if BaseLcn <= 127)
+ *   VCN  1 -> LCN BaseLcn + 50    (delta +50, 1 byte signed)
+ *   VCN  2 -> LCN BaseLcn + 100   (delta +50, 1 byte signed)
+ *   ...
+ * Each run encodes as 1-byte length + 1-byte offset = 3 bytes (control 0x11).
+ * 5 runs = 15 bytes mapping pairs + 1 terminator = 16 bytes — exactly
+ * 8-byte aligned, so no slot slack. Adding one more run forces re-encoding
+ * to 19 bytes and triggers migration.
+ */
+static ULONG
+BuildTightNonResidentAttr(PUCHAR Out, ULONG OutSize,
+                          ULONG AttrType, const WCHAR *Name, USHORT NameLen,
+                          ULONGLONG BaseLcn, ULONG NumRuns, ULONG ClusterSize,
+                          USHORT Instance)
+{
+    PNTFS_ATTR_RECORD Attr = (PNTFS_ATTR_RECORD)Out;
+    ULONG NameOffset, MapPairsOffset, TotalLen;
+    PUCHAR MapPairs;
+    ULONG MapPairsLen = 0;
+    ULONG i;
+    LONGLONG PrevLcn = 0;
+
+    memset(Out, 0, OutSize);
+    Attr->Type = AttrType;
+    Attr->IsNonResident = 1;
+    Attr->NameLength = (UCHAR)NameLen;
+    Attr->Flags = 0;
+    Attr->Instance = Instance;
+
+    NameOffset = FIELD_OFFSET(NTFS_ATTR_RECORD, NonResident) + sizeof(Attr->NonResident);
+    if (NameLen > 0) {
+        Attr->NameOffset = (USHORT)NameOffset;
+        memcpy(Out + NameOffset, Name, NameLen * sizeof(WCHAR));
+        MapPairsOffset = ALIGN_UP_BY(NameOffset + NameLen * sizeof(WCHAR), 8);
+    } else {
+        Attr->NameOffset = 0;
+        MapPairsOffset = ALIGN_UP_BY(NameOffset, 8);
+    }
+    Attr->NonResident.MappingPairsOffset = (USHORT)MapPairsOffset;
+
+    Attr->NonResident.LowestVCN = 0;
+    Attr->NonResident.HighestVCN = NumRuns - 1;
+    Attr->NonResident.CompressionUnit = 0;
+    Attr->NonResident.AllocatedSize = (LONGLONG)NumRuns * ClusterSize;
+    Attr->NonResident.DataSize = (LONGLONG)NumRuns * ClusterSize;
+    Attr->NonResident.InitializedSize = (LONGLONG)NumRuns * ClusterSize;
+    Attr->NonResident.CompressedSize = 0;
+
+    MapPairs = Out + MapPairsOffset;
+    for (i = 0; i < NumRuns; i++) {
+        LONGLONG Lcn = (LONGLONG)BaseLcn + (LONGLONG)i * 50;
+        LONGLONG Delta = Lcn - PrevLcn;
+        /* All deltas fit in 1 signed byte (BaseLcn <= 127, increments of 50). */
+        MapPairs[MapPairsLen++] = 0x11;       /* lengthSize=1, offsetSize=1 */
+        MapPairs[MapPairsLen++] = 0x01;       /* length = 1 cluster */
+        MapPairs[MapPairsLen++] = (UCHAR)(Delta & 0xff);
+        PrevLcn = Lcn;
+    }
+    MapPairs[MapPairsLen++] = 0x00;           /* terminator */
+
+    /* For NumRuns=5: MapPairsLen = 16, naturally 8-aligned -> zero slot slack. */
+    TotalLen = ALIGN_UP_BY(MapPairsOffset + MapPairsLen, 8);
+    Attr->Length = TotalLen;
+    return TotalLen;
+}
+
+/* Add a dummy resident filler attribute (using $STANDARD_INFORMATION type, since
+ * every file has one anyway and it's the lowest type code so the chain stays
+ * sorted) of the given value length. Returns total bytes consumed by the
+ * attribute slot.
+ */
+static ULONG
+BuildDummyResidentAttr(PUCHAR Out, ULONG ValueLen, USHORT Instance)
+{
+    PNTFS_ATTR_RECORD Attr = (PNTFS_ATTR_RECORD)Out;
+    ULONG HdrLen, ValueOffset, TotalLen;
+
+    HdrLen = FIELD_OFFSET(NTFS_ATTR_RECORD, Resident) + sizeof(Attr->Resident);
+    ValueOffset = ALIGN_UP_BY(HdrLen, VALUE_OFFSET_ALIGNMENT);
+    TotalLen = ALIGN_UP_BY(ValueOffset + ValueLen, ATTR_RECORD_ALIGNMENT);
+
+    memset(Out, 0, TotalLen);
+    Attr->Type = AttributeStandardInformation;
+    Attr->Length = TotalLen;
+    Attr->IsNonResident = 0;
+    Attr->NameLength = 0;
+    Attr->NameOffset = 0;
+    Attr->Flags = 0;
+    Attr->Instance = Instance;
+    Attr->Resident.ValueLength = ValueLen;
+    Attr->Resident.ValueOffset = (USHORT)ValueOffset;
+    Attr->Resident.Flags = 0;
+    Attr->Resident.Reserved = 0;
+    return TotalLen;
+}
+
+static NTSTATUS
+WriteSyntheticTightRecord(PDEVICE_EXTENSION Vcb, ULONG Mft,
+                          ULONG AttrType, const WCHAR *Name, USHORT NameLen,
+                          ULONGLONG BaseLcn, ULONG NumRuns)
+{
+    PFILE_RECORD_HEADER FR = NtfsCreateEmptyFileRecord(Vcb);
+    PNTFS_ATTR_RECORD FillerSlot;
+    PNTFS_ATTR_RECORD AttrSlot;
+    PNTFS_ATTR_RECORD End;
+    ULONG FillerLen;
+    ULONG AttrLen;
+    ULONG FillerValueLen;
+    ULONG Used;
+    NTSTATUS Status;
+
+    if (!FR) return STATUS_INSUFFICIENT_RESOURCES;
+    FR->MFTRecordNumber = Mft;
+
+    /* Layout: [filler $STANDARD_INFORMATION] [synthetic non-resident attr] [end]
+     * Choose FillerValueLen so that BytesInUse ends within ~8 bytes of
+     * BytesPerFileRecord. That removes the "extend slot using free record
+     * space" escape valve from AddRun and forces it to migrate. */
+    FillerSlot = (PNTFS_ATTR_RECORD)((ULONG_PTR)FR + FR->AttributeOffset);
+
+    /* Compute the synthetic attribute's exact size first so we can size the
+     * filler to leave essentially zero free space in the file record. */
+    {
+        ULONG SynthMpOff = FIELD_OFFSET(NTFS_ATTR_RECORD, NonResident) + sizeof(FillerSlot->NonResident);
+        ULONG SynthMpStart = NameLen ? ALIGN_UP_BY(SynthMpOff + NameLen * sizeof(WCHAR), 8)
+                                     : ALIGN_UP_BY(SynthMpOff, 8);
+        /* 5 runs * 3 bytes + 1 terminator = 16 bytes (already 8-aligned). */
+        ULONG SynthLen = ALIGN_UP_BY(SynthMpStart + 16, ATTR_RECORD_ALIGNMENT);
+        ULONG EndReserve = 2 * sizeof(ULONG);
+        ULONG FillerHdrLen = FIELD_OFFSET(NTFS_ATTR_RECORD, Resident) + sizeof(FillerSlot->Resident);
+        ULONG FillerValueOffset = ALIGN_UP_BY(FillerHdrLen, VALUE_OFFSET_ALIGNMENT);
+        ULONG MaxFillerTotal = Vcb->NtfsInfo.BytesPerFileRecord
+                             - FR->AttributeOffset
+                             - SynthLen
+                             - EndReserve;
+        FillerValueLen = MaxFillerTotal - FillerValueOffset;
+        FillerValueLen &= ~7U;  /* keep total 8-aligned */
+    }
+    FillerLen = BuildDummyResidentAttr((PUCHAR)FillerSlot, FillerValueLen, FR->NextAttributeNumber++);
+
+    AttrSlot = (PNTFS_ATTR_RECORD)((ULONG_PTR)FillerSlot + FillerLen);
+    AttrLen = BuildTightNonResidentAttr((PUCHAR)AttrSlot,
+                                        Vcb->NtfsInfo.BytesPerFileRecord - FR->AttributeOffset - FillerLen,
+                                        AttrType, Name, NameLen,
+                                        BaseLcn, NumRuns, Vcb->NtfsInfo.BytesPerCluster,
+                                        FR->NextAttributeNumber++);
+
+    End = (PNTFS_ATTR_RECORD)((ULONG_PTR)AttrSlot + AttrLen);
+    End->Type = AttributeEnd;
+    End->Length = FILE_RECORD_END;
+    Used = FR->AttributeOffset + FillerLen + AttrLen + 2 * sizeof(ULONG);
+    FR->BytesInUse = Used;
+
+    /* Free space the resize path can use. We want this to be small enough that
+     * AddRun's "use the rest of the record" fallback also fails. */
+    {
+        ULONG Free = Vcb->NtfsInfo.BytesPerFileRecord - Used;
+        printf("  synth record: filler=%u synth=%u BytesInUse=%u free=%u\n",
+               FillerLen, AttrLen, Used, Free);
+    }
+
+    Status = UpdateFileRecord(Vcb, Mft, FR);
+    free(FR);
+    return Status;
+}
+
+/* Burn N clusters near LCN base so the next allocation lands far away
+ * (forces a fragmented mapping pair when AddRun encodes the next run). */
+static NTSTATUS
+BurnClusters(PDEVICE_EXTENSION Vcb, ULONG StartHint, ULONG Count)
+{
+    ULONG First = 0, Got = 0;
+    return NtfsAllocateClusters(Vcb, StartHint, Count, &First, &Got);
+}
+
+static int
+RunCallerWiringTest(PDEVICE_EXTENSION Vcb, const char *Description,
+                    ULONG AttrType, const WCHAR *Name, USHORT NameLen)
+{
+    NTSTATUS Status;
+    PFILE_RECORD_HEADER FR = NULL;
+    PNTFS_ATTR_CONTEXT AttrCtx = NULL;
+    ULONG AttrOffset = 0;
+    LARGE_INTEGER NewSize;
+    ULONG Mft = NTFS_FILE_FIRST_USER_FILE;
+    /* 5 fragmented runs at 3 bytes each + terminator = 16 bytes (8-aligned). */
+    const ULONG NumRuns = 5;
+    const ULONGLONG BaseLcn = 100;
+    int rc = 1;
+
+    printf("\n=== %s ===\n", Description);
+
+    /* Burn LCN BaseLcn..BaseLcn+NumRuns*50+50 so SetNonResidentAttributeDataLength
+     * cannot extend the existing runs contiguously and must allocate elsewhere. */
+    {
+        ULONG Burn = NumRuns * 50 + 50;
+        ULONG First = 0, Got = 0;
+        Status = NtfsAllocateClusters(Vcb, (ULONG)BaseLcn, Burn, &First, &Got);
+        if (!NT_SUCCESS(Status) || Got != Burn) {
+            fprintf(stderr, "  pre-burn failed 0x%x got=%u\n", (unsigned)Status, Got);
+            return 1;
+        }
+    }
+    printf("  burned LCN range starting at %llu (%u clusters)\n",
+           (unsigned long long)BaseLcn, NumRuns * 50 + 50);
+
+    Status = WriteSyntheticTightRecord(Vcb, Mft, AttrType, Name, NameLen, BaseLcn, NumRuns);
+    if (!NT_SUCCESS(Status)) {
+        fprintf(stderr, "  WriteSyntheticTightRecord failed 0x%x\n", (unsigned)Status);
+        return 1;
+    }
+
+    FR = ExAllocateFromNPagedLookasideList(&Vcb->FileRecLookasideList);
+    Status = ReadFileRecord(Vcb, Mft, FR);
+    if (!NT_SUCCESS(Status)) {
+        fprintf(stderr, "  ReadFileRecord failed 0x%x\n", (unsigned)Status);
+        goto out;
+    }
+
+    Status = FindAttribute(Vcb, FR, AttrType, NameLen ? Name : L"", NameLen, &AttrCtx, &AttrOffset);
+    if (!NT_SUCCESS(Status)) {
+        fprintf(stderr, "  FindAttribute failed 0x%x\n", (unsigned)Status);
+        goto out;
+    }
+
+    /* THE call: grow the attribute via the production path. */
+    NewSize.QuadPart = (LONGLONG)(NumRuns + 1) * Vcb->NtfsInfo.BytesPerCluster;
+    printf("  pre-grow: AttrCtx->FileMFTIndex=%llu MigratedToMFTIndex=%llu pRecord->Length=%u\n",
+           (unsigned long long)AttrCtx->FileMFTIndex,
+           (unsigned long long)AttrCtx->MigratedToMFTIndex,
+           AttrCtx->pRecord->Length);
+
+    Status = SetNonResidentAttributeDataLength(Vcb, AttrCtx, AttrOffset, FR, &NewSize);
+    if (!NT_SUCCESS(Status)) {
+        fprintf(stderr, "  FAIL: SetNonResidentAttributeDataLength returned 0x%x\n", (unsigned)Status);
+        goto out;
+    }
+    printf("  post-grow: AttrCtx->FileMFTIndex=%llu MigratedToMFTIndex=%llu\n",
+           (unsigned long long)AttrCtx->FileMFTIndex,
+           (unsigned long long)AttrCtx->MigratedToMFTIndex);
+
+    /* Verify migration actually happened (this test specifically constructed
+     * a state where it should). */
+    if (AttrCtx->MigratedToMFTIndex == 0) {
+        fprintf(stderr, "  FAIL: expected migration to trigger; MigratedToMFTIndex still 0\n");
+        goto out;
+    }
+    printf("  migration triggered to child MFT %llu\n",
+           (unsigned long long)AttrCtx->MigratedToMFTIndex);
+
+    /* Persist the in-memory base FR (SetNonResidentAttributeDataLength leaves
+     * the caller responsible). The migration itself persisted base via
+     * UpdateFileRecord inside MigrateAttributeToList — but the caller's local
+     * FR buffer here is the post-migration version, so writing it back is a
+     * no-op-equivalent. We do it anyway to mirror what AllocateIndexNode does. */
+    Status = UpdateFileRecord(Vcb, Mft, FR);
+    if (!NT_SUCCESS(Status)) {
+        fprintf(stderr, "  UpdateFileRecord post-migration failed 0x%x\n", (unsigned)Status);
+        goto out;
+    }
+
+    /* Re-read the base from disk and confirm $ATTRIBUTE_LIST is there. */
+    {
+        PFILE_RECORD_HEADER BaseDisk = ExAllocateFromNPagedLookasideList(&Vcb->FileRecLookasideList);
+        ULONG ListOff;
+        Status = ReadFileRecord(Vcb, Mft, BaseDisk);
+        if (!NT_SUCCESS(Status)) {
+            fprintf(stderr, "  FAIL: ReadFileRecord(base) post-migration: 0x%x\n", (unsigned)Status);
+            ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk);
+            goto out;
+        }
+        ListOff = FindAttributeListOffset(BaseDisk);
+        if (ListOff == 0) {
+            fprintf(stderr, "  FAIL: post-migration base has no $ATTRIBUTE_LIST\n");
+            ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk);
+            goto out;
+        }
+        if (RecordHasAttributeType(BaseDisk, AttrType, Name, NameLen)) {
+            fprintf(stderr, "  FAIL: post-migration base still has the migrated attribute\n");
+            ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk);
+            goto out;
+        }
+        ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk);
+    }
+    printf("  on-disk base: $ATTRIBUTE_LIST present, attribute removed OK\n");
+
+    /* Now do the FindAttribute round-trip on a freshly-read base, exactly the
+     * way subsequent driver operations would: simulate the next AllocateIndexNode
+     * call after migration has happened. */
+    {
+        PFILE_RECORD_HEADER BaseDisk2 = ExAllocateFromNPagedLookasideList(&Vcb->FileRecLookasideList);
+        PNTFS_ATTR_CONTEXT VerifyCtx = NULL;
+        ULONG VerifyOffset = 0;
+        Status = ReadFileRecord(Vcb, Mft, BaseDisk2);
+        if (!NT_SUCCESS(Status)) {
+            ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk2);
+            goto out;
+        }
+        Status = FindAttribute(Vcb, BaseDisk2, AttrType, NameLen ? Name : L"", NameLen,
+                               &VerifyCtx, &VerifyOffset);
+        if (!NT_SUCCESS(Status)) {
+            fprintf(stderr, "  FAIL: FindAttribute on post-migration base returned 0x%x\n",
+                    (unsigned)Status);
+            ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk2);
+            goto out;
+        }
+        printf("  FindAttribute on re-read base: ctx->FileMFTIndex=%llu offset=0x%x\n",
+               (unsigned long long)VerifyCtx->FileMFTIndex, VerifyOffset);
+        if (VerifyCtx->pRecord->NonResident.HighestVCN != NumRuns) {
+            fprintf(stderr, "  FAIL: HighestVCN=%llu expected %u after grow\n",
+                    (unsigned long long)VerifyCtx->pRecord->NonResident.HighestVCN, NumRuns);
+            ReleaseAttributeContext(VerifyCtx);
+            ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk2);
+            goto out;
+        }
+        printf("  post-migration HighestVCN=%u — grow recorded correctly\n", NumRuns);
+        ReleaseAttributeContext(VerifyCtx);
+        ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BaseDisk2);
+    }
+
+    printf("  PASS: %s\n", Description);
+    rc = 0;
+
+out:
+    if (AttrCtx) ReleaseAttributeContext(AttrCtx);
+    if (FR) ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, FR);
+    return rc;
+}
+
 /* ---- Image setup helper ---- */
 
 static NTSTATUS
@@ -820,6 +1161,39 @@ int main(int argc, char *argv[])
         }
         failures += RunCoalesceTest(&Vcb, "Coalesce: named non-resident $DATA back to base",
                                     AttributeData, Stream, 7);
+    }
+
+    /* Caller wiring tests — exercise the production caller chain
+     * (SetNonResidentAttributeDataLength -> AddRun -> MigrateAttributeToList)
+     * for $INDEX_ALLOCATION and named $DATA, instead of calling
+     * MigrateAttributeToList directly.  These tests prove the wiring that
+     * AllocateIndexNode (Phase B/C2) and finfo.c/rw.c (Phase C1) rely on. */
+    {
+        const WCHAR I30[] = {'$','I','3','0'};
+        if (ResetImage(&Vcb, imgpath) != STATUS_SUCCESS) {
+            fprintf(stderr, "ResetImage failed\n"); return 1;
+        }
+        failures += RunCallerWiringTest(&Vcb,
+            "Caller wiring B: SetNonResidentAttributeDataLength on $INDEX_ALLOCATION",
+            AttributeIndexAllocation, I30, 4);
+    }
+    {
+        const WCHAR Stream[] = {'S','t','r','e','a','m','1'};
+        if (ResetImage(&Vcb, imgpath) != STATUS_SUCCESS) {
+            fprintf(stderr, "ResetImage failed\n"); return 1;
+        }
+        failures += RunCallerWiringTest(&Vcb,
+            "Caller wiring C1: SetNonResidentAttributeDataLength on named $DATA",
+            AttributeData, Stream, 7);
+    }
+    {
+        const WCHAR I30[] = {'$','I','3','0'};
+        if (ResetImage(&Vcb, imgpath) != STATUS_SUCCESS) {
+            fprintf(stderr, "ResetImage failed\n"); return 1;
+        }
+        failures += RunCallerWiringTest(&Vcb,
+            "Caller wiring C2: SetNonResidentAttributeDataLength on $BITMAP",
+            AttributeBitmap, I30, 4);
     }
 
     if (g_disk_fd >= 0) close(g_disk_fd);
