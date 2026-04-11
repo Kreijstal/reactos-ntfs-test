@@ -43,6 +43,22 @@ test-resident-grow: test_resident_grow.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
 	@echo "Running resident attribute growth test..."
 	./$(TEST_RESIDENT)
 
+# Pure in-memory B-tree test (no disk I/O, fastest iteration)
+TEST_BTREE_INMEM = test_btree_inmem
+test_btree_inmem: test_btree_inmem.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
+	$(CC) $(CFLAGS) -o $@ test_btree_inmem.c $(NTFS_SRCS)
+
+# B-tree integration test against a real mkntfs-formatted image
+TEST_BTREE_SPLIT = test_btree_split
+test_btree_split: test_btree_split.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
+	$(CC) $(CFLAGS) -o $@ test_btree_split.c $(NTFS_SRCS)
+
+test-btree-inmem: test_btree_inmem
+	./test_btree_inmem
+
+test-btree-split: test_btree_split
+	./test_btree_split
+
 # mkntfs portable formatter sources (compiled WITHOUT the mock header)
 MKNTFS_DIR = $(REACTOS_DIR)/sdk/lib/fslib/ntfslib
 MKNTFS_SRCS = $(MKNTFS_DIR)/mkntfs.c $(MKNTFS_DIR)/attrdef.c $(MKNTFS_DIR)/upcase.c
@@ -74,7 +90,8 @@ run-format-copy: test-format-copy
 	./$(TEST_FMTCOPY) /tmp/test_fmtcopy.img
 
 clean:
-	rm -f $(TARGET) $(TEST_RESIDENT) $(TEST_FMTCOPY) $(TEST_FMTCOPY)_asan
+	rm -f $(TARGET) $(TEST_RESIDENT) $(TEST_FMTCOPY) $(TEST_FMTCOPY)_asan \
+	      $(TEST_BTREE_INMEM) $(TEST_BTREE_SPLIT) *.o
 
 # Create a test NTFS image
 test-image:
@@ -85,4 +102,5 @@ test-image:
 test: $(TARGET) test-image
 	./$(TARGET) test.img
 
-.PHONY: all full clean test test-image test-format-copy test-format-copy-asan run-format-copy
+.PHONY: all full clean test test-image test-format-copy test-format-copy-asan run-format-copy \
+        test-btree-inmem test-btree-split

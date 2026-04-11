@@ -87,6 +87,8 @@ typedef intptr_t  LONG_PTR;
 #define STATUS_MEDIA_WRITE_PROTECTED ((NTSTATUS)0xC00000A2)
 #define STATUS_DATA_ERROR            ((NTSTATUS)0xC000003E)
 #define STATUS_USER_MAPPED_FILE      ((NTSTATUS)0xC0000243)
+#define STATUS_FILE_IS_A_DIRECTORY   ((NTSTATUS)0xC00000BA)
+#define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035)
 
 #define NT_SUCCESS(Status)  (((NTSTATUS)(Status)) >= 0)
 
@@ -141,6 +143,10 @@ typedef UCHAR KIRQL, *PKIRQL;
 #define KeInitializeSpinLock(Lock) (*(Lock) = 0)
 #define KeAcquireSpinLock(Lock, OldIrql) (*(OldIrql) = 0)
 #define KeReleaseSpinLock(Lock, OldIrql)
+#define PASSIVE_LEVEL 0
+#define APC_LEVEL     1
+#define DISPATCH_LEVEL 2
+#define KeGetCurrentIrql() PASSIVE_LEVEL
 
 /* Resource (no-op in userspace) */
 typedef struct _ERESOURCE { int dummy; } ERESOURCE, *PERESOURCE;
@@ -255,6 +261,12 @@ static inline BOOLEAN RtlIsNameLegalDOS8Dot3(PCUNICODE_STRING Name, void *OemNam
     return TRUE;
 }
 
+static inline BOOLEAN RtlEqualUnicodeString(PCUNICODE_STRING S1, PCUNICODE_STRING S2, BOOLEAN CaseInsensitive)
+{
+    if (S1->Length != S2->Length) return FALSE;
+    return RtlCompareUnicodeString(S1, S2, CaseInsensitive) == 0;
+}
+
 /* Bitmap */
 typedef struct _RTL_BITMAP {
     ULONG SizeOfBitMap;
@@ -355,6 +367,17 @@ static inline BOOLEAN FsRtlIsNameInExpression(PUNICODE_STRING Expr, PUNICODE_STR
     return RtlCompareUnicodeString(Expr, Name, IgnoreCase) == 0;
 }
 
+static inline BOOLEAN FsRtlDoesNameContainWildCards(PUNICODE_STRING Name)
+{
+    USHORT i;
+    for (i = 0; i < Name->Length / sizeof(WCHAR); i++) {
+        WCHAR c = Name->Buffer[i];
+        if (c == '*' || c == '?' || c == '"' || c == '<' || c == '>')
+            return TRUE;
+    }
+    return FALSE;
+}
+
 static inline void FsRtlDissectName(UNICODE_STRING Path, PUNICODE_STRING First, PUNICODE_STRING Remaining)
 {
     USHORT i;
@@ -386,6 +409,7 @@ typedef struct _CACHE_MANAGER_CALLBACKS { void *a, *b, *c, *d; } CACHE_MANAGER_C
 #define CcInitializeCacheMap(F, S, P, C, ...) ((void)0)
 #define CcUninitializeCacheMap(F, T, E) ((BOOLEAN)TRUE)
 #define CcSetFileSizes(F, S)
+/* CcFlushCache, CcPurgeCacheSection defined below after PSECTION_OBJECT_POINTERS */
 
 #define STATUS_PENDING ((NTSTATUS)0x00000103)
 
@@ -419,7 +443,7 @@ typedef struct _IRP { int dummy; } IRP, *PIRP;
 
 /* Additional types needed by driver .c files */
 #define ALIGN_UP_BY(size, align) (((ULONG_PTR)(size) + (align) - 1) & ~((ULONG_PTR)(align) - 1))
-#define VALUE_OFFSET_ALIGNMENT 8
+/* VALUE_OFFSET_ALIGNMENT is defined by ntfs.h (=4) — don't redefine here */
 #define KeQuerySystemTime(T) ((T)->QuadPart = 0)
 #define ObDereferenceObject(O)
 #define IoSetShareAccess(a,b,c,d)
@@ -535,6 +559,32 @@ NTSTATUS NtfsReadDisk(PDEVICE_OBJECT DeviceObject,
 
 /* MmCanFileBeTruncated stub */
 static inline BOOLEAN MmCanFileBeTruncated(PSECTION_OBJECT_POINTERS S, PLARGE_INTEGER NewSize)
+{
+    return TRUE;
+}
+
+/* MmFlushForWrite stub — no cache to flush in userspace */
+static inline BOOLEAN MmFlushForWrite(PSECTION_OBJECT_POINTERS S, PLARGE_INTEGER NewSize)
+{
+    return TRUE;
+}
+
+/* MmFlushImageSection / MmForceSectionClosed — no Mm subsystem in userspace */
+static inline BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS S, ULONG FlushType)
+{
+    return TRUE;
+}
+static inline BOOLEAN MmForceSectionClosed(PSECTION_OBJECT_POINTERS S, BOOLEAN DelaySegment)
+{
+    return TRUE;
+}
+
+/* Cache manager flush/purge stubs (declared after PSECTION_OBJECT_POINTERS exists) */
+static inline void CcFlushCache(PSECTION_OBJECT_POINTERS S, PLARGE_INTEGER Off, ULONG Len, PIO_STATUS_BLOCK Iosb)
+{
+    if (Iosb) { Iosb->Status = STATUS_SUCCESS; Iosb->Information = 0; }
+}
+static inline BOOLEAN CcPurgeCacheSection(PSECTION_OBJECT_POINTERS S, PLARGE_INTEGER Off, ULONG Len, BOOLEAN U)
 {
     return TRUE;
 }
