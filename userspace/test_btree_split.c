@@ -201,8 +201,11 @@ int main(int argc, char *argv[])
 
     printf("MFT ready. Now creating files in root directory (MFT 5)...\n");
 
-    /* Create 200 files in the root directory to trigger multiple B-tree splits */
+    /* Create N files in the root directory to trigger multiple B-tree splits.
+     * Default 200; override via -DNUM_FILES=N at compile time. */
+    #ifndef NUM_FILES
     #define NUM_FILES 200
+    #endif
     WCHAR names[NUM_FILES][32];
     int i;
     int create_failures = 0;

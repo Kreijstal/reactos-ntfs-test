@@ -1,0 +1,53 @@
+=== NTFS test_btree_split baseline against ~/git/reactos at 0671afdc03b [NTFS] Implement FileAllInformation, FileAlternateNameInformation, FilePositionInformation set, and fix two defensive stubs ===
+
+=== NUM_FILES=200 ===
+All 200 files created. Now verifying lookups...
+PASS: All 200 files found successfully!
+exit_code=0
+
+=== NUM_FILES=500 ===
+All 500 files created. Now verifying lookups...
+PASS: All 500 files found successfully!
+exit_code=0
+
+=== NUM_FILES=1000 ===
+All 1000 files created. Now verifying lookups...
+PASS: All 1000 files found successfully!
+exit_code=0
+
+=== NUM_FILES=2000 ===
+All 2000 files created. Now verifying lookups...
+PASS: All 2000 files found successfully!
+exit_code=0
+
+=== NUM_FILES=3000 ===
+FAILED: 4 files could not be created
+exit_code=0
+
+=== NUM_FILES=5000 ===
+FAILED: 4 files could not be created
+exit_code=0
+
+=== Bisection between N=2000 (PASS) and N=3000 (FAIL) ===
+N=2200: PASS (all created, all looked up)
+N=2500: PASS (all created, all looked up)
+N=2700: FAIL — 2 files could not be created
+N=2900: FAIL — 4 files could not be created
+
+=== Exact failure mode at N=2700 ===
+stderr message: "FIXME: Need to create attribute list!
+                  Max Data Run Length available: 472, RunBufferSize: 473"
+
+Source: drivers/filesystems/ntfs/attrib.c:697 (AddRun → STATUS_NOT_IMPLEMENTED)
+
+Interpretation: as the root directory's $INDEX_ALLOCATION grows past
+~2700 entries, its non-resident data runs exceed 472 bytes — one byte
+more than the slot allocated in the base file record. The driver's
+AddRun() doesn't know how to migrate the attribute to an $ATTRIBUTE_LIST,
+so the file creation fails.
+
+This is the "Phase 4" item ($ATTRIBUTE_LIST migration phase A) from the
+plan, NOT the "Phase 2" (B-tree node split) that was originally
+prioritized. B-tree splits are working correctly through at least 2500
+entries — the memory note about "51/200 fail" appears to be stale (the
+B-tree VCN corruption was fixed in commit 0f206c73ae2).
