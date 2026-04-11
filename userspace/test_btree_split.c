@@ -54,8 +54,34 @@ NTSTATUS NtfsWriteDiskCached(PDEVICE_EXTENSION Vcb, LONGLONG Off, ULONG Len, con
 NTSTATUS NtfsReadSectors(PDEVICE_OBJECT DevObj, ULONG Sec, ULONG Cnt, ULONG SzSec, PUCHAR Buf, BOOLEAN Ov)
 { return NtfsReadDisk(DevObj, (LONGLONG)Sec * SzSec, Cnt * SzSec, SzSec, Buf, Ov); }
 
+/* Mirrors the real NtfsCreateEmptyFileRecord() from create.c — without these
+ * field initializations the buffer is all zeros and AddFixupArray underflows
+ * UsaCount on a freshly-allocated BlankFileRecord (e.g. inside IncreaseMftSize). */
 PFILE_RECORD_HEADER NtfsCreateEmptyFileRecord(PDEVICE_EXTENSION Vcb)
-{ return (PFILE_RECORD_HEADER)calloc(1, Vcb->NtfsInfo.BytesPerFileRecord); }
+{
+    PFILE_RECORD_HEADER FileRecord;
+    PNTFS_ATTR_RECORD NextAttribute;
+
+    FileRecord = (PFILE_RECORD_HEADER)calloc(1, Vcb->NtfsInfo.BytesPerFileRecord);
+    if (!FileRecord)
+        return NULL;
+
+    FileRecord->Ntfs.Type = NRH_FILE_TYPE;
+    FileRecord->Ntfs.UsaOffset = FIELD_OFFSET(FILE_RECORD_HEADER, MFTRecordNumber) + sizeof(ULONG);
+    FileRecord->BytesAllocated = Vcb->NtfsInfo.BytesPerFileRecord;
+    FileRecord->Ntfs.UsaCount = (FileRecord->BytesAllocated / Vcb->NtfsInfo.BytesPerSector) + 1;
+    FileRecord->SequenceNumber = 1;
+    FileRecord->AttributeOffset = FileRecord->Ntfs.UsaOffset + (2 * FileRecord->Ntfs.UsaCount);
+    FileRecord->AttributeOffset = ALIGN_UP_BY(FileRecord->AttributeOffset, ATTR_RECORD_ALIGNMENT);
+    FileRecord->Flags = FRH_IN_USE;
+    FileRecord->BytesInUse = FileRecord->AttributeOffset + sizeof(ULONG) * 2;
+
+    NextAttribute = (PNTFS_ATTR_RECORD)((ULONG_PTR)FileRecord + FileRecord->AttributeOffset);
+    NextAttribute->Type = AttributeEnd;
+    NextAttribute->Length = FILE_RECORD_END;
+
+    return FileRecord;
+}
 
 #ifndef STATUS_DISK_FULL
 #define STATUS_DISK_FULL ((NTSTATUS)0xC000007FL)
@@ -154,11 +180,14 @@ static NTSTATUS SetupMft(PDEVICE_EXTENSION Vcb)
     Status = FixupUpdateSequenceArray(Vcb, &Mft0->Ntfs);
     if (!NT_SUCCESS(Status)) { free(Mft0); return Status; }
     Vcb->MasterFileTable = Mft0;
+    fprintf(stderr, "[trace] SetupMft: Vcb->MasterFileTable = %p (size=%u)\n",
+            Mft0, Vcb->NtfsInfo.BytesPerFileRecord);
 
     PNTFS_ATTR_CONTEXT MftCtx = NULL;
-    Status = FindAttribute(Vcb, Mft0, AttributeData, L"", 0, &MftCtx, NULL);
+    Status = FindAttribute(Vcb, Mft0, AttributeData, L"", 0, &MftCtx, &Vcb->MftDataOffset);
     if (!NT_SUCCESS(Status)) { free(Mft0); return Status; }
     Vcb->MFTContext = MftCtx;
+    fprintf(stderr, "[trace] SetupMft: Vcb->MftDataOffset = 0x%x\n", Vcb->MftDataOffset);
     return STATUS_SUCCESS;
 }
 
@@ -170,6 +199,9 @@ int main(int argc, char *argv[])
     NTSTATUS Status;
     const char *imgpath = NULL;
     int created_img = 0;
+
+    setbuf(stdout, NULL);
+    setbuf(stderr, NULL);
 
     if (argc >= 2) {
         imgpath = argv[1];

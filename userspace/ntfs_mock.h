@@ -589,6 +589,16 @@ static inline BOOLEAN CcPurgeCacheSection(PSECTION_OBJECT_POINTERS S, PLARGE_INT
     return TRUE;
 }
 
+/* NTFS_CHECK_POOL in ntfs.h is a Windows-kernel-pool metadata sanity check
+ * that walks the allocation header (P-16) as if it were a Windows pool header.
+ * In userspace under glibc malloc, the bytes there are completely different
+ * metadata, so the check reads garbage and triggers spurious "corruption"
+ * asserts (or out-of-bounds reads under ASan).  Disable DBG so the ntfs.h
+ * macro definition picks the no-op branch. */
+#ifdef DBG
+#undef DBG
+#endif
+
 /* Now include the patched ntfs.h (with DRIVER_DISPATCH lines removed) */
 #undef NTFS_H
 #include <ntfs.h>
