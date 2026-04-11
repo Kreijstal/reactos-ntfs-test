@@ -31,6 +31,25 @@ NTSTATUS NtfsReadSectors(IN PDEVICE_OBJECT DevObj, IN ULONG DiskSector,
 static int g_disk_fd = -1;
 static int g_readonly = 1;  /* default read-only */
 
+/* Stub for cached I/O (just falls through to uncached) */
+NTSTATUS NtfsReadDiskCached(IN PDEVICE_EXTENSION Vcb,
+                            IN LONGLONG StartingOffset,
+                            IN ULONG Length,
+                            IN OUT PUCHAR Buffer)
+{
+    (void)Vcb;
+    return NtfsReadDisk(NULL, StartingOffset, Length, 512, Buffer, FALSE);
+}
+
+NTSTATUS NtfsWriteDiskCached(IN PDEVICE_EXTENSION Vcb,
+                             IN LONGLONG StartingOffset,
+                             IN ULONG Length,
+                             IN const PUCHAR Buffer)
+{
+    (void)Vcb;
+    return NtfsWriteDisk(NULL, StartingOffset, Length, 512, Buffer);
+}
+
 /* Stubs for cluster allocation (in fsctl.c) */
 NTSTATUS NtfsAllocateClusters(PDEVICE_EXTENSION DeviceExt, ULONG FirstDesiredCluster,
                               ULONG DesiredClusters, PULONG FirstAssignedCluster,
@@ -244,10 +263,12 @@ int main(int argc, char *argv[])
     }
 
     memset(&Vcb, 0, sizeof(Vcb));
-    memset(&NtfsGlobalData, 0, sizeof(NtfsGlobalData));
+    memset(&_NtfsGlobalDataStorage, 0, sizeof(_NtfsGlobalDataStorage));
 
     /* Initialize lookaside lists */
     ExInitializeNPagedLookasideList(&Vcb.FileRecLookasideList, NULL, NULL, 0, 1024, 0, 0);
+    ExInitializeNPagedLookasideList(&NtfsGlobalData->AttrCtxtLookasideList, NULL, NULL, 0,
+                                    sizeof(NTFS_ATTR_CONTEXT), 0, 0);
 
     Status = InitVcbFromBootSector(&Vcb);
     if (!NT_SUCCESS(Status))
@@ -274,6 +295,71 @@ int main(int argc, char *argv[])
         {
             TestReadMftRecord(&Vcb, i);
         }
+    }
+
+    /* Test: look up 'drivers' in system32 (MFT 25) via NtfsFindMftRecord */
+    printf("\n=== B-tree lookup test ===\n");
+    {
+        /* First we need to set up Vcb.MasterFileTable and Vcb.MFTContext
+         * so that ReadFileRecord() works. Read MFT record 0 to get the $DATA runlist. */
+        PFILE_RECORD_HEADER MftRecord0 = (PFILE_RECORD_HEADER)malloc(Vcb.NtfsInfo.BytesPerFileRecord);
+        LONGLONG MftOffset = Vcb.NtfsInfo.MftStart.QuadPart;
+        Status = NtfsReadDisk(NULL, MftOffset, Vcb.NtfsInfo.BytesPerFileRecord, 512, (PUCHAR)MftRecord0, FALSE);
+        if (NT_SUCCESS(Status) && MftRecord0->Ntfs.Type == NRH_FILE_TYPE) {
+            Status = FixupUpdateSequenceArray(&Vcb, &MftRecord0->Ntfs);
+            if (!NT_SUCCESS(Status)) {
+                printf("FixupUpdateSequenceArray for $MFT failed: 0x%x\n", (unsigned)Status);
+            }
+        }
+        if (NT_SUCCESS(Status)) {
+            Vcb.MasterFileTable = MftRecord0;
+
+            /* Find the $DATA attribute in MFT record 0 */
+            PNTFS_ATTR_CONTEXT MFTContext = NULL;
+            Status = FindAttribute(&Vcb, MftRecord0, AttributeData, L"", 0, &MFTContext, NULL);
+            if (NT_SUCCESS(Status)) {
+                Vcb.MFTContext = MFTContext;
+                printf("MFT $DATA context set up (DataSize=%llu)\n",
+                       (unsigned long long)MFTContext->pRecord->NonResident.DataSize);
+
+                /* Now test: find 'drivers' in MFT 25 (system32) */
+                UNICODE_STRING SearchName;
+                WCHAR searchBuf[] = L"drivers";
+                SearchName.Buffer = searchBuf;
+                SearchName.Length = wcslen(searchBuf) * sizeof(WCHAR);
+                SearchName.MaximumLength = SearchName.Length;
+
+                ULONG FirstEntry = 0;
+                ULONGLONG FoundMFTIndex = 0;
+
+                printf("Looking up 'drivers' in MFT 25 (system32)...\n");
+                Status = NtfsFindMftRecord(&Vcb, 25, &SearchName, &FirstEntry, FALSE, FALSE, &FoundMFTIndex);
+                if (NT_SUCCESS(Status)) {
+                    printf("  FOUND: MFT index = %llu\n", (unsigned long long)FoundMFTIndex);
+                } else {
+                    printf("  FAILED: status = 0x%08x\n", (unsigned)Status);
+                }
+
+                /* Also try other known files */
+                WCHAR ntdllBuf[] = L"ntdll.dll";
+                SearchName.Buffer = ntdllBuf;
+                SearchName.Length = wcslen(ntdllBuf) * sizeof(WCHAR);
+                SearchName.MaximumLength = SearchName.Length;
+                FirstEntry = 0;
+                printf("Looking up 'ntdll.dll' in MFT 25 (system32)...\n");
+                Status = NtfsFindMftRecord(&Vcb, 25, &SearchName, &FirstEntry, FALSE, FALSE, &FoundMFTIndex);
+                if (NT_SUCCESS(Status)) {
+                    printf("  FOUND: MFT index = %llu\n", (unsigned long long)FoundMFTIndex);
+                } else {
+                    printf("  FAILED: status = 0x%08x\n", (unsigned)Status);
+                }
+
+                ReleaseAttributeContext(MFTContext);
+            } else {
+                printf("Failed to find $DATA attribute in $MFT: 0x%x\n", (unsigned)Status);
+            }
+        }
+        free(MftRecord0);
     }
 
     close(g_disk_fd);

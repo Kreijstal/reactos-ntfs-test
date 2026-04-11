@@ -37,7 +37,7 @@ while [ $# -gt 0 ]; do
         --test-image)  TEST_IMG="$2"; shift 2 ;;
         --serial-log)  SERIAL_LOG="$2"; shift 2 ;;
         --timeout)     TIMEOUT="$2"; shift 2 ;;
-        --gui)         DISPLAY_OPT="-display gtk"; shift ;;
+        --gui)         DISPLAY_OPT="-display none"; shift ;;
         --memory)      MEMORY="$2"; shift 2 ;;
         -h|--help)     usage 0 ;;
         -*)            echo "Unknown option: $1" >&2; usage 1 ;;

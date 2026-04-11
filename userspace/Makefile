@@ -4,6 +4,7 @@ NTFS_SRC = $(REACTOS_DIR)/drivers/filesystems/ntfs
 CC = gcc
 CFLAGS = -O2 -g -Wall -Wno-unused-function -Wno-unused-variable \
          -Wno-multichar -Wno-error -Wno-incompatible-pointer-types -Wno-implicit-function-declaration \
+         -fshort-wchar \
          -include ntfs_mock.h \
          -Istubs \
          -I$(NTFS_SRC) \
@@ -35,8 +36,45 @@ $(TARGET): ntfs_test.c ntfs_mock.h stubs/ntfs.h
 full: ntfs_test.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
 	$(CC) $(CFLAGS) -o $(TARGET) ntfs_test.c $(NTFS_SRCS)
 
+# Test for InternalSetResidentAttributeLength bug (resident $DATA growth)
+TEST_RESIDENT = test_resident_grow
+test-resident-grow: test_resident_grow.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
+	$(CC) $(CFLAGS) -o $(TEST_RESIDENT) test_resident_grow.c $(NTFS_SRCS)
+	@echo "Running resident attribute growth test..."
+	./$(TEST_RESIDENT)
+
+# mkntfs portable formatter sources (compiled WITHOUT the mock header)
+MKNTFS_DIR = $(REACTOS_DIR)/sdk/lib/fslib/ntfslib
+MKNTFS_SRCS = $(MKNTFS_DIR)/mkntfs.c $(MKNTFS_DIR)/attrdef.c $(MKNTFS_DIR)/upcase.c
+MKNTFS_CFLAGS = -O2 -g -Wall -Wno-unused-function -I$(MKNTFS_DIR)
+
+# Compile mkntfs object files separately (no -include ntfs_mock.h)
+mkntfs.o: $(MKNTFS_DIR)/mkntfs.c $(MKNTFS_DIR)/mkntfs.h $(MKNTFS_DIR)/ntfs_types.h
+	$(CC) $(MKNTFS_CFLAGS) -c -o $@ $<
+attrdef.o: $(MKNTFS_DIR)/attrdef.c $(MKNTFS_DIR)/ntfs_types.h
+	$(CC) $(MKNTFS_CFLAGS) -c -o $@ $<
+upcase.o: $(MKNTFS_DIR)/upcase.c $(MKNTFS_DIR)/ntfs_types.h
+	$(CC) $(MKNTFS_CFLAGS) -c -o $@ $<
+MKNTFS_OBJS = mkntfs.o attrdef.o upcase.o
+
+# Format + copy test: combines mkntfs formatter with NTFS driver
+TEST_FMTCOPY = test_format_copy
+test-format-copy: test_format_copy.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS) $(MKNTFS_OBJS)
+	$(CC) $(CFLAGS) -I$(MKNTFS_DIR) -o $(TEST_FMTCOPY) test_format_copy.c $(NTFS_SRCS) $(MKNTFS_OBJS)
+	@echo "Built $(TEST_FMTCOPY)"
+
+test-format-copy-asan: test_format_copy.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS) $(MKNTFS_OBJS:.o=_asan.o)
+	$(CC) $(MKNTFS_CFLAGS) -fsanitize=address -c -o mkntfs_asan.o $(MKNTFS_DIR)/mkntfs.c
+	$(CC) $(MKNTFS_CFLAGS) -fsanitize=address -c -o attrdef_asan.o $(MKNTFS_DIR)/attrdef.c
+	$(CC) $(MKNTFS_CFLAGS) -fsanitize=address -c -o upcase_asan.o $(MKNTFS_DIR)/upcase.c
+	$(CC) $(CFLAGS) -I$(MKNTFS_DIR) -fsanitize=address -o $(TEST_FMTCOPY)_asan test_format_copy.c $(NTFS_SRCS) mkntfs_asan.o attrdef_asan.o upcase_asan.o
+	@echo "Built $(TEST_FMTCOPY)_asan (with AddressSanitizer)"
+
+run-format-copy: test-format-copy
+	./$(TEST_FMTCOPY) /tmp/test_fmtcopy.img
+
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) $(TEST_RESIDENT) $(TEST_FMTCOPY) $(TEST_FMTCOPY)_asan
 
 # Create a test NTFS image
 test-image:
@@ -47,4 +85,4 @@ test-image:
 test: $(TARGET) test-image
 	./$(TARGET) test.img
 
-.PHONY: all full clean test test-image
+.PHONY: all full clean test test-image test-format-copy test-format-copy-asan run-format-copy

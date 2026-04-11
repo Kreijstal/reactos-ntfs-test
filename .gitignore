@@ -9,3 +9,5 @@ userspace/stubs/ntfs.h
 *.a
 tests/libntos-user/test_libntos_user
 tools/pe-loader/ntos_pe_loader
+userspace/test_*
+!userspace/test_*.c

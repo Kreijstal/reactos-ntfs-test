@@ -522,10 +522,8 @@ static inline WCHAR *_mock_wcsrchr(const WCHAR *s, WCHAR c)
 /* CODE_SEG - no-op */
 #define CODE_SEG(x)
 
-/* Pack pragmas - use GCC attributes directly */
-#define _INC_PSHPACK1
-#define _INC_POPPACK
-/* ntfs.h uses #include <pshpack1.h> / <poppack.h> which we redirect */
+/* Pack pragmas — redirect to GCC packed attribute via stub headers */
+/* Create stub pshpack1.h and poppack.h if they don't exist */
 
 /* Disk I/O - to be provided by test harness */
 NTSTATUS NtfsReadDisk(PDEVICE_OBJECT DeviceObject,
