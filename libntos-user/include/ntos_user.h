@@ -81,13 +81,14 @@ typedef struct _UNICODE_STRING {
 } UNICODE_STRING, *PUNICODE_STRING;
 
 /* Tag-discriminated dispatcher object so KeWaitForSingleObject can route
- * to the right backend (KEVENT vs KSEMAPHORE) without callers having to
- * use a separate wait routine per object type. The real kernel routes
- * via DISPATCHER_HEADER::Type; we keep a parallel tag with the same
- * intent. */
+ * to the right backend (KEVENT vs KSEMAPHORE vs generic dispatcher)
+ * without callers having to use a separate wait routine per object
+ * type. The real kernel routes via DISPATCHER_HEADER::Type; we keep a
+ * parallel tag with the same intent. */
 typedef enum _KOBJECT_TAG {
     KObjectTagEvent = 0,
-    KObjectTagSemaphore = 1
+    KObjectTagSemaphore = 1,
+    KObjectTagDispatcher = 2
 } KOBJECT_TAG;
 
 typedef struct _KEVENT {
@@ -122,11 +123,107 @@ LONG NTAPI KeReleaseSemaphore(PKSEMAPHORE Semaphore,
                               LONG Adjustment,
                               BOOLEAN Wait);
 
+/* NTDDI gate selector — moved up here from the KTHREAD block so the
+ * KWAIT_BLOCK / DISPATCHER_HEADER definitions below can be gated on
+ * the same macros. The KTHREAD block further down references the same
+ * names. */
+#define NTOS_USER_NTDDI_WIN8 0x06020000
+#ifndef NTOS_USER_NTDDI_VERSION
+#define NTOS_USER_NTDDI_VERSION 0x05020400 /* default to NT 5.2 SP4 */
+#endif
+
+/* Forward decls for the generic-dispatcher wait-block path. */
+struct _KWAIT_BLOCK;
+struct _KTHREAD;
+
+/* DISPATCHER_HEADER: minimal subset used by the generic-dispatcher
+ * wait-block traversal harness. Type/Size are bookkeeping; SignalState
+ * is the satisfy/release counter; WaitListHead anchors the linked
+ * waiters (their KWAIT_BLOCK::WaitListEntry is inserted here). */
+typedef struct _DISPATCHER_HEADER {
+    UCHAR Type;
+    UCHAR Size;
+    LONG SignalState;
+    /* Doubly-linked list head — links KWAIT_BLOCK::WaitListEntry. */
+    struct _DISPATCHER_HEADER_LIST_ENTRY {
+        struct _DISPATCHER_HEADER_LIST_ENTRY *Flink;
+        struct _DISPATCHER_HEADER_LIST_ENTRY *Blink;
+    } WaitListHead;
+} DISPATCHER_HEADER, *PDISPATCHER_HEADER;
+
+typedef struct _DISPATCHER_HEADER_LIST_ENTRY DH_LIST_ENTRY, *PDH_LIST_ENTRY;
+
+#define KDISPATCHER_TYPE_EVENT_NOTIFY 0
+#define KDISPATCHER_TYPE_EVENT_SYNCH 1
+#define KDISPATCHER_TYPE_SEMAPHORE 5
+
+/* KWAIT_BLOCK: at NTDDI_WIN8 Microsoft removed the NextWaitBlock pointer
+ * and replaced the cyclic per-block list with an array head (KTHREAD::
+ * WaitBlockList) plus a count (KTHREAD::WaitBlockCount). The same
+ * source must compile under both gates so the harness can validate
+ * either traversal pattern.
+ *
+ * Pre-WIN8: every block carries NextWaitBlock to the next; the last
+ * block links back to the first (cyclic). Iteration:
+ *   block = head; do { ...; block = block->NextWaitBlock; }
+ *   while (block != head);
+ *
+ * WIN8+: block array is contiguous, walked via Thread->WaitBlockCount.
+ * Iteration:
+ *   for (i = 0; i < count; i++) { block = &array[i]; ... }
+ */
+typedef struct _KWAIT_BLOCK {
+    DH_LIST_ENTRY WaitListEntry;
+    struct _KTHREAD *Thread;
+    PVOID Object;
+#if (NTOS_USER_NTDDI_VERSION < NTOS_USER_NTDDI_WIN8)
+    struct _KWAIT_BLOCK *NextWaitBlock;
+#endif
+    USHORT WaitKey;
+    UCHAR WaitType;
+    UCHAR BlockState;
+} KWAIT_BLOCK, *PKWAIT_BLOCK;
+
+#define WaitAny 1
+#define WaitAll 0
+
+#define THREAD_WAIT_OBJECTS 4
+
+/* Generic dispatcher object — exercises the real KWAIT_BLOCK traversal
+ * path in KeWaitForSingleObject / KeWaitForMultipleObjects. The
+ * harness uses these to validate the gated wait-block-list traversal
+ * under both NTDDI layouts.
+ *
+ * Distinct from KEVENT/KSEMAPHORE which use pthread_cond directly and
+ * therefore do not exercise wait-block list mechanics. */
+typedef struct _KDISPATCHER_OBJECT {
+    KOBJECT_TAG Tag;
+    pthread_mutex_t Mutex;
+    pthread_cond_t Cond;
+    DISPATCHER_HEADER Header;
+} KDISPATCHER_OBJECT, *PKDISPATCHER_OBJECT;
+
+void NTAPI KeInitializeDispatcher(PKDISPATCHER_OBJECT Dispatcher,
+                                  UCHAR Type,
+                                  LONG SignalState);
+LONG NTAPI KeSatisfyDispatcher(PKDISPATCHER_OBJECT Dispatcher, LONG Adjustment);
+
 NTSTATUS NTAPI KeWaitForSingleObject(PVOID Object,
                                      KWAIT_REASON WaitReason,
                                      MODE WaitMode,
                                      BOOLEAN Alertable,
                                      PLARGE_INTEGER Timeout OPTIONAL);
+
+#define MAXIMUM_WAIT_OBJECTS 64
+
+NTSTATUS NTAPI KeWaitForMultipleObjects(ULONG Count,
+                                        PVOID Object[],
+                                        UCHAR WaitType,
+                                        KWAIT_REASON WaitReason,
+                                        MODE WaitMode,
+                                        BOOLEAN Alertable,
+                                        PLARGE_INTEGER Timeout OPTIONAL,
+                                        PKWAIT_BLOCK WaitBlockArray OPTIONAL);
 
 typedef UCHAR KIRQL, *PKIRQL;
 #define PASSIVE_LEVEL ((KIRQL)0)
@@ -172,11 +269,10 @@ void NTAPI KeReleaseInStackQueuedSpinLock(PKLOCK_QUEUE_HANDLE Handle);
  *
  * Fields trimmed to what the APC-lock harness actually uses; the rest of
  * a real KTHREAD (priority, scheduler links, etc.) is intentionally
- * absent — it isn't on the lock-sync critical path. */
-#define NTOS_USER_NTDDI_WIN8 0x06020000
-#ifndef NTOS_USER_NTDDI_VERSION
-#define NTOS_USER_NTDDI_VERSION 0x05020400 /* default to NT 5.2 SP4 */
-#endif
+ * absent — it isn't on the lock-sync critical path.
+ *
+ * NTOS_USER_NTDDI_WIN8 / NTOS_USER_NTDDI_VERSION are defined further up
+ * (above KWAIT_BLOCK) since the dispatcher types need the same gate. */
 
 #define KAPC_FILL_SIZE 56
 
@@ -226,6 +322,25 @@ typedef struct _KTHREAD {
     /* Test-only bookkeeping — count of APCs delivered to this thread so
      * the harness can assert that all queued APCs ran exactly once. */
     LONG ApcsDelivered;
+    /* Wait-block list state — gated so the harness exercises either
+     * traversal pattern.
+     *
+     *  - Pre-WIN8: WaitBlockList anchors a cyclic list whose nodes
+     *    carry NextWaitBlock; iteration terminates when the chase
+     *    pointer wraps back to the head.
+     *
+     *  - WIN8+: the head plus a fixed-size embedded array
+     *    (WaitBlock[THREAD_WAIT_OBJECTS]) plus an explicit
+     *    WaitBlockCount drive the array-indexed walk. Microsoft also
+     *    moved the head ON-thread at this gate (it lived elsewhere
+     *    pre-Win8); we mirror the field placement to keep the same
+     *    layout shape both sides.
+     */
+    PKWAIT_BLOCK WaitBlockList;
+#if (NTOS_USER_NTDDI_VERSION >= NTOS_USER_NTDDI_WIN8)
+    KWAIT_BLOCK WaitBlock[THREAD_WAIT_OBJECTS];
+    UCHAR WaitBlockCount;
+#endif
 } KTHREAD, *PKTHREAD;
 
 /* Initialise the suspend-mechanism pair appropriate for this NTDDI

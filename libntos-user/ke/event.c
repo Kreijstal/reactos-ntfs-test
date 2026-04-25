@@ -180,6 +180,12 @@ WaitForSemaphore(PKSEMAPHORE Semaphore, PLARGE_INTEGER Timeout)
     return Status;
 }
 
+/* Forwarder into wait.c's gated KWAIT_BLOCK-list traversal path; only
+ * KDISPATCHER_OBJECT routes through here. KEVENT/KSEMAPHORE remain on
+ * the simpler pthread_cond paths above. */
+extern NTSTATUS NTAPI KeWaitForSingleDispatcher_Internal(PKDISPATCHER_OBJECT,
+                                                         PLARGE_INTEGER);
+
 NTSTATUS
 NTAPI
 KeWaitForSingleObject(PVOID Object,
@@ -197,13 +203,16 @@ KeWaitForSingleObject(PVOID Object,
     if (!Object)
         return STATUS_INVALID_PARAMETER;
 
-    /* KEVENT and KSEMAPHORE both have KOBJECT_TAG as the first field;
+    /* All three primitives carry KOBJECT_TAG as the first field;
      * dispatch on it to pick the right backend (the real kernel routes
      * via DISPATCHER_HEADER::Type). */
     Tag = *(KOBJECT_TAG *)Object;
 
     if (Tag == KObjectTagSemaphore)
         return WaitForSemaphore((PKSEMAPHORE)Object, Timeout);
+    if (Tag == KObjectTagDispatcher)
+        return KeWaitForSingleDispatcher_Internal((PKDISPATCHER_OBJECT)Object,
+                                                  Timeout);
 
     return WaitForEvent((PKEVENT)Object, Timeout);
 }

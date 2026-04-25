@@ -20,11 +20,13 @@ WIN8_SRCS = \
 	$(ROOT)/libntos-user/ke/spinlock.c \
 	$(ROOT)/libntos-user/ke/thread.c \
 	$(ROOT)/libntos-user/ke/apc.c \
+	$(ROOT)/libntos-user/ke/wait.c \
 	$(ROOT)/libntos-user/io/device.c \
 	$(ROOT)/libntos-user/io/irp.c
 WIN8_OBJS = $(patsubst $(ROOT)/libntos-user/%.c,$(WIN8_OBJDIR)/%.o,$(WIN8_SRCS))
 
-TARGETS = test_libntos_user test_apc_stress test_suspend_stress test_suspend_stress_win8
+TARGETS = test_libntos_user test_apc_stress test_suspend_stress test_suspend_stress_win8 \
+          test_wait_stress test_wait_stress_win8
 
 .PHONY: all clean run
 
@@ -43,6 +45,12 @@ test_suspend_stress: test_suspend_stress.c $(ROOT)/libntos-user/libntos-user.a $
 test_suspend_stress_win8: test_suspend_stress.c $(WIN8_LIB) $(ROOT)/libntos-user/include/ntos_user.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DNTOS_USER_NTDDI_VERSION=0x06020000 -o $@ $< $(WIN8_LIB) $(LDFLAGS)
 
+test_wait_stress: test_wait_stress.c $(ROOT)/libntos-user/libntos-user.a $(ROOT)/libntos-user/include/ntos_user.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $< $(LDLIBS) $(LDFLAGS)
+
+test_wait_stress_win8: test_wait_stress.c $(WIN8_LIB) $(ROOT)/libntos-user/include/ntos_user.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DNTOS_USER_NTDDI_VERSION=0x06020000 -o $@ $< $(WIN8_LIB) $(LDFLAGS)
+
 $(WIN8_LIB): $(WIN8_OBJS)
 	$(AR) rcs $@ $^
 
@@ -55,6 +63,8 @@ run: $(TARGETS)
 	./test_apc_stress
 	./test_suspend_stress
 	./test_suspend_stress_win8
+	./test_wait_stress
+	./test_wait_stress_win8
 
 clean:
 	rm -f $(TARGETS)
