@@ -35,6 +35,11 @@ typedef void *PVOID;
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000D)
 #define STATUS_NO_MEMORY ((NTSTATUS)0xC0000017)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009A)
+#define STATUS_NO_CALLBACK_ACTIVE ((NTSTATUS)0xC0000258)
+
+#ifndef FIELD_OFFSET
+#define FIELD_OFFSET(Type, Field) ((LONG)__builtin_offsetof(Type, Field))
+#endif
 
 #if defined(__x86_64__)
 #define NTAPI __attribute__((ms_abi))
@@ -288,9 +293,50 @@ typedef struct _KAPC_STATE {
     BOOLEAN UserApcPending;
 } KAPC_STATE, *PKAPC_STATE;
 
-/* Forward declarations needed for the suspend-mechanism fields; the
- * full KAPC type appears further down. */
+/* KAPC ordering note: the KAPC layout has to be visible before KTHREAD
+ * at NTDDI_WIN8 because the SchedulerApc union inside KTHREAD references
+ * FIELD_OFFSET(KAPC, SystemArgument2) to place the LegoData/CallbackStack
+ * alias at the same offset Microsoft does. The enum/function-pointer
+ * typedefs that KAPC needs were originally below KTHREAD; they were
+ * lifted up so the union-fill arithmetic compiles. */
+typedef enum _KAPC_ENVIRONMENT {
+    OriginalApcEnvironment = 0,
+    AttachedApcEnvironment = 1,
+    CurrentApcEnvironment = 2,
+    InsertApcEnvironment = 3
+} KAPC_ENVIRONMENT;
+
+typedef enum _KPROCESSOR_MODE {
+    KernelProcessorMode = 0,
+    UserProcessorMode = 1
+} KPROCESSOR_MODE;
+
 struct _KAPC;
+struct _KTHREAD;
+typedef void (NTAPI *PKKERNEL_ROUTINE)(struct _KAPC *Apc,
+                                       void **NormalRoutine,
+                                       void **NormalContext,
+                                       void **SystemArgument1,
+                                       void **SystemArgument2);
+typedef void (NTAPI *PKRUNDOWN_ROUTINE)(struct _KAPC *Apc);
+typedef void (NTAPI *PKNORMAL_ROUTINE)(void *NormalContext,
+                                       void *SystemArgument1,
+                                       void *SystemArgument2);
+
+typedef struct _KAPC {
+    /* Singly-linked queue link, pushed onto KAPC_STATE::ApcListHead[mode]. */
+    struct _KAPC *Next;
+    struct _KTHREAD *Thread;
+    KAPC_ENVIRONMENT ApcStateIndex;
+    KPROCESSOR_MODE ApcMode;
+    BOOLEAN Inserted;
+    PKKERNEL_ROUTINE KernelRoutine;
+    PKRUNDOWN_ROUTINE RundownRoutine;
+    PKNORMAL_ROUTINE NormalRoutine;
+    void *NormalContext;
+    void *SystemArgument1;
+    void *SystemArgument2;
+} KAPC, *PKAPC;
 
 typedef struct _KTHREAD {
     /* Always-present fields, layout-stable across NTDDI versions for the
@@ -316,12 +362,46 @@ typedef struct _KTHREAD {
     struct _KAPC *SuspendApcSlot;       /* SuspendApc — embedded by name */
 #else
     KEVENT SuspendEvent;
-    struct _KAPC *SchedulerApcSlot;     /* SchedulerApc — embedded by name */
 #endif
     LONG SuspendCount;
     /* Test-only bookkeeping — count of APCs delivered to this thread so
      * the harness can assert that all queued APCs ran exactly once. */
     LONG ApcsDelivered;
+    /* User-mode callout stack save area.
+     *
+     *  - Pre-WIN8: KTHREAD has a dedicated PVOID CallbackStack slot at a
+     *    well-known offset (Win7 amd64: 0x1E8). KiUserModeCallout /
+     *    NtCallbackReturn read and write it directly.
+     *
+     *  - WIN8+: Microsoft removed the dedicated slot and reuses the
+     *    same-sized PVOID LegoData PVOID inside the SchedulerApc union
+     *    (real KTHREAD field per the public symbols, unused by modern
+     *    code). The kernel sources still spell the access as
+     *    Thread->CallbackStack via a same-offset C union. The harness
+     *    must mirror that aliasing exactly so the kernel-side fix
+     *    sdk/include/ndk/ketypes.h is validated outside the kernel
+     *    before it ships. */
+#if (NTOS_USER_NTDDI_VERSION < NTOS_USER_NTDDI_WIN8)
+    PVOID CallbackStack;
+#else
+    union {
+        KAPC SchedulerApc;
+        struct {
+            UCHAR SchedulerApcFill4[FIELD_OFFSET(KAPC, SystemArgument2)];
+            union {
+                PVOID LegoData;
+                /* Reused at WIN8 since the dedicated slot was removed. */
+                PVOID CallbackStack;
+            };
+        };
+    };
+#endif
+    /* InitialStack: real kernel field; KiUserModeCallout saves the prior
+     * value into KCALLOUT_FRAME::InitialStack and replaces it with the
+     * aligned-down callout-frame address; NtCallbackReturn restores it.
+     * The harness exposes it for KipBeginCallback / KipReturnFromCallback
+     * symmetry. Layout-stable across NTDDI gates. */
+    PVOID InitialStack;
     /* Wait-block list state — gated so the harness exercises either
      * traversal pattern.
      *
@@ -342,6 +422,50 @@ typedef struct _KTHREAD {
     UCHAR WaitBlockCount;
 #endif
 } KTHREAD, *PKTHREAD;
+
+/* User-mode callout (KiUserModeCallout / NtCallbackReturn) save frame.
+ *
+ * Mirrors the kernel's KEXCEPTION_FRAME / KCALLOUT_FRAME field-touch
+ * subset that the user-mode callout path actually saves and restores:
+ * the prior CallbackStack pointer, the prior InitialStack, an opaque
+ * TrapFrame marker (the kernel saves the actual KTRAP_FRAME pointer;
+ * the harness keeps it as a sentinel for round-trip checks), plus a
+ * Magic field so corrupted-frame detection is testable. */
+typedef struct _KCALLOUT_FRAME {
+    ULONG_PTR CallbackStack;
+    ULONG_PTR InitialStack;
+    ULONG_PTR TrapFrame;
+    ULONG     Magic;
+} KCALLOUT_FRAME, *PKCALLOUT_FRAME;
+
+/* "CALLO" + "u7" -> 0xCA110007. Sentinel value KipBeginCallback writes
+ * into KCALLOUT_FRAME::Magic; KipReturnFromCallback rejects frames whose
+ * Magic doesn't match (mirrors the kernel's defensive shape check on
+ * the saved TrapFrame, but explicit so the harness can poke it). */
+#define KCALLOUT_FRAME_MAGIC 0xCA110007u
+
+/* User-mode callout simulation. Push a frame on the current thread's
+ * CallbackStack chain (saving the prior value into the frame) and pop
+ * back. The pop fails with STATUS_NO_CALLBACK_ACTIVE if the supplied
+ * frame is not at the top of the chain (LIFO discipline) and with
+ * STATUS_INVALID_PARAMETER if Magic is wrong. The two helpers are the
+ * harness equivalent of the field touches in
+ * ntoskrnl/ke/amd64/usercall.c's KiUserModeCallout / NtCallbackReturn. */
+void NTAPI KipBeginCallback(PKCALLOUT_FRAME Frame);
+NTSTATUS NTAPI KipReturnFromCallback(PKCALLOUT_FRAME Frame);
+
+/* Win8 KTHREAD-layout invariant: CallbackStack must alias LegoData at
+ * the same machine offset. The kernel-side fix (commit aliasing them
+ * via a same-offset C union inside the SchedulerApc fill block) is
+ * what this harness exists to validate; failing this static_assert
+ * means the union layout drifted and the kernel's
+ * Thread->CallbackStack reads/writes would land on a different slot
+ * from the public-symbol LegoData. */
+#if (NTOS_USER_NTDDI_VERSION >= NTOS_USER_NTDDI_WIN8)
+_Static_assert(__builtin_offsetof(KTHREAD, CallbackStack) ==
+               __builtin_offsetof(KTHREAD, LegoData),
+               "KTHREAD::CallbackStack must alias LegoData at WIN8 layout");
+#endif
 
 /* Initialise the suspend-mechanism pair appropriate for this NTDDI
  * layout. Idempotent — safe to call from KeRegisterCurrentThread. */
@@ -376,57 +500,15 @@ void NTAPI KeRegisterCurrentThread(PKTHREAD Thread);
 void NTAPI KeUnregisterCurrentThread(void);
 PKTHREAD NTAPI KeGetCurrentThread(void);
 
-/* APC primitives.
+/* KAPC primitive routines.
  *
- * KAPC carries the kernel routine the dispatcher will run plus the
- * normal/system arguments. KeInsertQueueApc adds it to the target
- * thread's ApcState queue under the appropriate per-thread lock; once
- * a queued APC's target thread reaches a drain point
- * (KiDispatchPendingApc), the kernel routine fires exactly once and the
- * thread's ApcsDelivered counter ticks.
- *
- * Layout subset: only the fields the lock-sync harness actually
- * inspects. KAPC_ENVIRONMENT is the field that selects
- * KAPC_STATE_ENVIRONMENT vs ATTACHED_ENVIRONMENT in the real kernel;
- * we always run in OriginalApcEnvironment for the harness. */
-typedef enum _KAPC_ENVIRONMENT {
-    OriginalApcEnvironment = 0,
-    AttachedApcEnvironment = 1,
-    CurrentApcEnvironment = 2,
-    InsertApcEnvironment = 3
-} KAPC_ENVIRONMENT;
-
-typedef enum _KPROCESSOR_MODE {
-    KernelProcessorMode = 0,
-    UserProcessorMode = 1
-} KPROCESSOR_MODE;
-
-struct _KAPC;
-typedef void (NTAPI *PKKERNEL_ROUTINE)(struct _KAPC *Apc,
-                                       void **NormalRoutine,
-                                       void **NormalContext,
-                                       void **SystemArgument1,
-                                       void **SystemArgument2);
-typedef void (NTAPI *PKRUNDOWN_ROUTINE)(struct _KAPC *Apc);
-typedef void (NTAPI *PKNORMAL_ROUTINE)(void *NormalContext,
-                                       void *SystemArgument1,
-                                       void *SystemArgument2);
-
-typedef struct _KAPC {
-    /* Singly-linked queue link, pushed onto KAPC_STATE::ApcListHead[mode]. */
-    struct _KAPC *Next;
-    PKTHREAD Thread;
-    KAPC_ENVIRONMENT ApcStateIndex;
-    KPROCESSOR_MODE ApcMode;
-    BOOLEAN Inserted;
-    PKKERNEL_ROUTINE KernelRoutine;
-    PKRUNDOWN_ROUTINE RundownRoutine;
-    PKNORMAL_ROUTINE NormalRoutine;
-    void *NormalContext;
-    void *SystemArgument1;
-    void *SystemArgument2;
-} KAPC, *PKAPC;
-
+ * KAPC (defined above, before KTHREAD, because the WIN8 KTHREAD layout
+ * needs FIELD_OFFSET(KAPC, SystemArgument2)) carries the kernel routine
+ * the dispatcher will run plus the normal/system arguments.
+ * KeInsertQueueApc adds it to the target thread's ApcState queue under
+ * the appropriate per-thread lock; once a queued APC's target thread
+ * reaches a drain point (KiDispatchPendingApc), the kernel routine
+ * fires exactly once and the thread's ApcsDelivered counter ticks. */
 void NTAPI KeInitializeApc(PKAPC Apc,
                            PKTHREAD Thread,
                            KAPC_ENVIRONMENT Environment,

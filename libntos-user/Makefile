@@ -12,6 +12,7 @@ SRCS = \
 	ke/thread.c \
 	ke/apc.c \
 	ke/wait.c \
+	ke/callout.c \
 	io/device.c \
 	io/irp.c
 
