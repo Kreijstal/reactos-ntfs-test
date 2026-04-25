@@ -5,3 +5,7 @@ serial*.log
 *.img
 userspace/ntfs_test
 userspace/stubs/ntfs.h
+*.o
+*.a
+tests/libntos-user/test_libntos_user
+tools/pe-loader/ntos_pe_loader

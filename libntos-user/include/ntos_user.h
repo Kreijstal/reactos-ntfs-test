@@ -1,0 +1,251 @@
+#ifndef _NTOS_USER_H_
+#define _NTOS_USER_H_
+
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef uint8_t UCHAR, BOOLEAN;
+typedef uint16_t USHORT, WCHAR;
+typedef uint32_t ULONG;
+typedef int16_t CSHORT;
+typedef int8_t CCHAR;
+typedef int32_t LONG, NTSTATUS;
+typedef uint64_t ULONGLONG;
+typedef int64_t LONGLONG;
+typedef uintptr_t ULONG_PTR;
+typedef void *PVOID;
+
+#ifndef TRUE
+#define TRUE 1
+#endif
+#ifndef FALSE
+#define FALSE 0
+#endif
+
+#define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
+
+#define STATUS_SUCCESS ((NTSTATUS)0x00000000)
+#define STATUS_UNSUCCESSFUL ((NTSTATUS)0xC0000001)
+#define STATUS_NOT_IMPLEMENTED ((NTSTATUS)0xC0000002)
+#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000D)
+#define STATUS_NO_MEMORY ((NTSTATUS)0xC0000017)
+#define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009A)
+
+#if defined(__x86_64__)
+#define NTAPI __attribute__((ms_abi))
+#else
+#define NTAPI
+#endif
+#define IN
+#define OUT
+#define OPTIONAL
+
+typedef enum _POOL_TYPE {
+    NonPagedPool = 0,
+    PagedPool = 1
+} POOL_TYPE;
+
+PVOID NTAPI ExAllocatePoolWithTag(POOL_TYPE PoolType, size_t NumberOfBytes, ULONG Tag);
+void NTAPI ExFreePoolWithTag(PVOID P, ULONG Tag);
+void NTAPI ExFreePool(PVOID P);
+size_t NTAPI NtosUserPoolOutstandingAllocations(void);
+size_t NTAPI NtosUserPoolOutstandingBytes(void);
+
+typedef enum _EVENT_TYPE {
+    NotificationEvent = 0,
+    SynchronizationEvent = 1
+} EVENT_TYPE;
+
+typedef enum _KWAIT_REASON {
+    Executive = 0
+} KWAIT_REASON;
+
+typedef enum _MODE {
+    KernelMode = 0,
+    UserMode = 1
+} MODE;
+
+typedef struct _LARGE_INTEGER {
+    LONGLONG QuadPart;
+} LARGE_INTEGER, *PLARGE_INTEGER;
+
+typedef struct _UNICODE_STRING {
+    USHORT Length;
+    USHORT MaximumLength;
+    WCHAR *Buffer;
+} UNICODE_STRING, *PUNICODE_STRING;
+
+typedef struct _KEVENT {
+    pthread_mutex_t Mutex;
+    pthread_cond_t Cond;
+    EVENT_TYPE Type;
+    BOOLEAN Signaled;
+} KEVENT, *PKEVENT;
+
+void NTAPI KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State);
+LONG NTAPI KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait);
+void NTAPI KeClearEvent(PKEVENT Event);
+LONG NTAPI KeResetEvent(PKEVENT Event);
+NTSTATUS NTAPI KeWaitForSingleObject(PVOID Object,
+                                     KWAIT_REASON WaitReason,
+                                     MODE WaitMode,
+                                     BOOLEAN Alertable,
+                                     PLARGE_INTEGER Timeout OPTIONAL);
+
+typedef UCHAR KIRQL, *PKIRQL;
+#define PASSIVE_LEVEL ((KIRQL)0)
+#define APC_LEVEL ((KIRQL)1)
+#define DISPATCH_LEVEL ((KIRQL)2)
+
+KIRQL NTAPI KeGetCurrentIrql(void);
+void NTAPI KeRaiseIrql(KIRQL NewIrql, PKIRQL OldIrql);
+void NTAPI KeLowerIrql(KIRQL NewIrql);
+
+typedef struct _IO_STATUS_BLOCK {
+    union {
+        NTSTATUS Status;
+        PVOID Pointer;
+    };
+    ULONG_PTR Information;
+} IO_STATUS_BLOCK, *PIO_STATUS_BLOCK;
+
+typedef struct _DRIVER_OBJECT DRIVER_OBJECT, *PDRIVER_OBJECT;
+typedef struct _DEVICE_OBJECT DEVICE_OBJECT, *PDEVICE_OBJECT;
+typedef struct _IRP IRP, *PIRP;
+typedef struct _IO_STACK_LOCATION IO_STACK_LOCATION, *PIO_STACK_LOCATION;
+
+typedef NTSTATUS (NTAPI *PDRIVER_DISPATCH)(PDEVICE_OBJECT DeviceObject, PIRP Irp);
+typedef NTSTATUS (NTAPI *PIO_COMPLETION_ROUTINE)(PDEVICE_OBJECT DeviceObject,
+                                                PIRP Irp,
+                                                PVOID Context);
+typedef void (NTAPI *PDRIVER_UNLOAD)(PDRIVER_OBJECT DriverObject);
+
+#define IRP_MJ_CREATE 0x00
+#define IRP_MJ_READ 0x03
+#define IRP_MJ_WRITE 0x04
+#define IRP_MJ_CLOSE 0x02
+#define IRP_MJ_DEVICE_CONTROL 0x0E
+#define IRP_MJ_MAXIMUM_FUNCTION 0x1B
+
+#define SL_INVOKE_ON_SUCCESS 0x01
+#define SL_INVOKE_ON_ERROR 0x02
+#define SL_INVOKE_ON_CANCEL 0x04
+
+struct _IO_STACK_LOCATION {
+    UCHAR MajorFunction;
+    UCHAR MinorFunction;
+    UCHAR Control;
+    PDEVICE_OBJECT DeviceObject;
+    PIO_COMPLETION_ROUTINE CompletionRoutine;
+    PVOID Context;
+    union {
+        struct {
+            ULONG Length;
+            LARGE_INTEGER ByteOffset;
+        } Read;
+        struct {
+            ULONG Length;
+            LARGE_INTEGER ByteOffset;
+        } Write;
+        struct {
+            ULONG IoControlCode;
+            ULONG InputBufferLength;
+            ULONG OutputBufferLength;
+        } DeviceIoControl;
+    } Parameters;
+};
+
+struct _IRP {
+    IO_STATUS_BLOCK IoStatus;
+    PVOID AssociatedSystemBuffer;
+    UCHAR StackCount;
+    UCHAR CurrentLocation;
+    PIO_STACK_LOCATION Stack;
+};
+
+struct _DEVICE_OBJECT {
+    CSHORT Type;
+    USHORT Size;
+    LONG ReferenceCount;
+    PDRIVER_OBJECT DriverObject;
+    PDEVICE_OBJECT NextDevice;
+    PDEVICE_OBJECT AttachedDevice;
+    PIRP CurrentIrp;
+    PVOID Timer;
+    ULONG Flags;
+    ULONG Characteristics;
+    PVOID Vpb;
+    PVOID DeviceExtension;
+    ULONG DeviceType;
+    CCHAR StackSize;
+    union {
+        uint8_t Queue[80];
+    } Queue;
+    ULONG AlignmentRequirement;
+    uint8_t DeviceQueue[40];
+    uint8_t Dpc[64];
+    ULONG ActiveThreadCount;
+    PVOID SecurityDescriptor;
+    uint8_t DeviceLock[56];
+    USHORT SectorSize;
+    USHORT Spare1;
+    PVOID DeviceObjectExtension;
+    PVOID Reserved;
+};
+
+struct _DRIVER_OBJECT {
+    CSHORT Type;
+    CSHORT Size;
+    PDEVICE_OBJECT DeviceObject;
+    ULONG Flags;
+    PVOID DriverStart;
+    ULONG DriverSize;
+    PVOID DriverSection;
+    PVOID DriverExtension;
+    UNICODE_STRING DriverName;
+    PUNICODE_STRING HardwareDatabase;
+    PVOID FastIoDispatch;
+    PVOID DriverInit;
+    PVOID DriverStartIo;
+    PDRIVER_UNLOAD DriverUnload;
+    PDRIVER_DISPATCH MajorFunction[IRP_MJ_MAXIMUM_FUNCTION + 1];
+};
+
+NTSTATUS NTAPI IoCreateDevice(PDRIVER_OBJECT DriverObject,
+                              ULONG DeviceExtensionSize,
+                              PVOID DeviceName OPTIONAL,
+                              ULONG DeviceType,
+                              ULONG DeviceCharacteristics,
+                              BOOLEAN Exclusive,
+                              PDEVICE_OBJECT *DeviceObject);
+void NTAPI IoDeleteDevice(PDEVICE_OBJECT DeviceObject);
+PDEVICE_OBJECT NTAPI IoAttachDeviceToDeviceStack(PDEVICE_OBJECT SourceDevice,
+                                                 PDEVICE_OBJECT TargetDevice);
+void NTAPI IoDetachDevice(PDEVICE_OBJECT TargetDevice);
+
+PIRP NTAPI IoAllocateIrp(UCHAR StackSize, BOOLEAN ChargeQuota);
+void NTAPI IoFreeIrp(PIRP Irp);
+PIO_STACK_LOCATION NTAPI IoGetCurrentIrpStackLocation(PIRP Irp);
+PIO_STACK_LOCATION NTAPI IoGetNextIrpStackLocation(PIRP Irp);
+void NTAPI IoSetNextIrpStackLocation(PIRP Irp);
+void NTAPI IoSetCompletionRoutine(PIRP Irp,
+                                  PIO_COMPLETION_ROUTINE CompletionRoutine,
+                                  PVOID Context,
+                                  BOOLEAN InvokeOnSuccess,
+                                  BOOLEAN InvokeOnError,
+                                  BOOLEAN InvokeOnCancel);
+NTSTATUS NTAPI IoCallDriver(PDEVICE_OBJECT DeviceObject, PIRP Irp);
+void NTAPI IoCompleteRequest(PIRP Irp, UCHAR PriorityBoost);
+NTSTATUS NTAPI IofCallDriver(PDEVICE_OBJECT DeviceObject, PIRP Irp);
+void NTAPI IofCompleteRequest(PIRP Irp, UCHAR PriorityBoost);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
