@@ -101,10 +101,35 @@ typedef UCHAR KIRQL, *PKIRQL;
 #define PASSIVE_LEVEL ((KIRQL)0)
 #define APC_LEVEL ((KIRQL)1)
 #define DISPATCH_LEVEL ((KIRQL)2)
+/* SYNCH_LEVEL ranks above DISPATCH_LEVEL on every Microsoft IRQL ordering;
+ * the absolute number differs (amd64=12, x86=27) but the harness only cares
+ * about the relative order. */
+#define SYNCH_LEVEL ((KIRQL)12)
+#define HIGH_LEVEL ((KIRQL)31)
 
 KIRQL NTAPI KeGetCurrentIrql(void);
 void NTAPI KeRaiseIrql(KIRQL NewIrql, PKIRQL OldIrql);
 void NTAPI KeLowerIrql(KIRQL NewIrql);
+
+/* Queued spinlock primitives (KiAcquireApcLock* in ke_x.h is built on
+ * these). Userspace backing: a pthread_mutex with the IRQL stash kept on
+ * the caller's stack-resident KLOCK_QUEUE_HANDLE, exactly as the kernel
+ * keeps the queue entry. */
+typedef pthread_mutex_t KSPIN_LOCK, *PKSPIN_LOCK;
+
+typedef struct _KLOCK_QUEUE_HANDLE {
+    PKSPIN_LOCK Lock;
+    KIRQL OldIrql;
+} KLOCK_QUEUE_HANDLE, *PKLOCK_QUEUE_HANDLE;
+
+void NTAPI KeInitializeSpinLock(PKSPIN_LOCK SpinLock);
+void NTAPI KeAcquireInStackQueuedSpinLock(PKSPIN_LOCK SpinLock,
+                                          PKLOCK_QUEUE_HANDLE Handle);
+void NTAPI KeAcquireInStackQueuedSpinLockRaiseToSynch(PKSPIN_LOCK SpinLock,
+                                                      PKLOCK_QUEUE_HANDLE Handle);
+void NTAPI KeAcquireInStackQueuedSpinLockAtDpcLevel(PKSPIN_LOCK SpinLock,
+                                                    PKLOCK_QUEUE_HANDLE Handle);
+void NTAPI KeReleaseInStackQueuedSpinLock(PKLOCK_QUEUE_HANDLE Handle);
 
 typedef struct _IO_STATUS_BLOCK {
     union {

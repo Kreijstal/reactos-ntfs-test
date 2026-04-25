@@ -8,6 +8,7 @@ SRCS = \
 	ex/pool.c \
 	ke/event.c \
 	ke/irql.c \
+	ke/spinlock.c \
 	io/device.c \
 	io/irp.c
 
