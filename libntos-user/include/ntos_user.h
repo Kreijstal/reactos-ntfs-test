@@ -131,6 +131,62 @@ void NTAPI KeAcquireInStackQueuedSpinLockAtDpcLevel(PKSPIN_LOCK SpinLock,
                                                     PKLOCK_QUEUE_HANDLE Handle);
 void NTAPI KeReleaseInStackQueuedSpinLock(PKLOCK_QUEUE_HANDLE Handle);
 
+/* KTHREAD with two NTDDI-gated layouts.
+ *
+ * The point of carrying both layouts in userspace is to be able to
+ * compile the same KiAcquireApcLock* macros against each — the kernel's
+ * ke_x.h needs to be ported from ApcQueueLock (pre-WIN8) to ThreadLock
+ * (WIN8+), and we want to validate both code paths here before flipping
+ * the kernel.
+ *
+ * Fields trimmed to what the APC-lock harness actually uses; the rest of
+ * a real KTHREAD (priority, scheduler links, etc.) is intentionally
+ * absent — it isn't on the lock-sync critical path. */
+#define NTOS_USER_NTDDI_WIN8 0x06020000
+#ifndef NTOS_USER_NTDDI_VERSION
+#define NTOS_USER_NTDDI_VERSION 0x05020400 /* default to NT 5.2 SP4 */
+#endif
+
+#define KAPC_FILL_SIZE 56
+
+typedef struct _KAPC_STATE {
+    /* Forward queue lists — opaque payload until phase C. The shape is
+     * just two list heads + a process pointer + per-mode pending bits; we
+     * carry the bytes so layouts test cleanly even before the real APC
+     * dispatcher lands. */
+    void *ApcListHead[2];
+    void *Process;
+    BOOLEAN KernelApcInProgress;
+    BOOLEAN KernelApcPending;
+    BOOLEAN UserApcPending;
+} KAPC_STATE, *PKAPC_STATE;
+
+typedef struct _KTHREAD {
+    /* Always-present fields, layout-stable across NTDDI versions for the
+     * subset libntos-user models. */
+    KSPIN_LOCK ThreadLock;
+    KAPC_STATE ApcState;
+    USHORT KernelApcDisable;
+    USHORT SpecialApcDisable;
+    /* Pre-WIN8 only: separate per-thread APC queue lock. The Win8 kernel
+     * folded its callers onto ThreadLock; ke_x.h's KiAcquireApcLock*
+     * macros are the only consumer that still names this field. */
+#if (NTOS_USER_NTDDI_VERSION < NTOS_USER_NTDDI_WIN8)
+    KSPIN_LOCK ApcQueueLock;
+#endif
+    /* Test-only bookkeeping — count of APCs delivered to this thread so
+     * the harness can assert that all queued APCs ran exactly once. */
+    LONG ApcsDelivered;
+} KTHREAD, *PKTHREAD;
+
+/* Register the calling pthread as a "kernel thread" for the harness.
+ * After this returns, KeGetCurrentThread() yields the supplied PKTHREAD,
+ * and its lock fields are initialised. Each pthread that participates
+ * in APC traffic must call this exactly once. */
+void NTAPI KeRegisterCurrentThread(PKTHREAD Thread);
+void NTAPI KeUnregisterCurrentThread(void);
+PKTHREAD NTAPI KeGetCurrentThread(void);
+
 typedef struct _IO_STATUS_BLOCK {
     union {
         NTSTATUS Status;

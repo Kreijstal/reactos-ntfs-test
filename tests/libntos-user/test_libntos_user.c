@@ -127,5 +127,64 @@ main(void)
     Ok &= Require(NtosUserPoolOutstandingBytes() == 0,
                   "pool tracker has no leaked bytes");
 
+    /* Phase A: queued spinlock primitives. */
+    {
+        KSPIN_LOCK Lock;
+        KLOCK_QUEUE_HANDLE Handle;
+
+        KeInitializeSpinLock(&Lock);
+
+        KeAcquireInStackQueuedSpinLock(&Lock, &Handle);
+        Ok &= Require(KeGetCurrentIrql() == DISPATCH_LEVEL,
+                      "KeAcquireInStackQueuedSpinLock raises to DISPATCH_LEVEL");
+        Ok &= Require(Handle.OldIrql == PASSIVE_LEVEL,
+                      "queued spinlock stashes the prior IRQL on its stack handle");
+        KeReleaseInStackQueuedSpinLock(&Handle);
+        Ok &= Require(KeGetCurrentIrql() == PASSIVE_LEVEL,
+                      "KeReleaseInStackQueuedSpinLock lowers IRQL back");
+
+        KeAcquireInStackQueuedSpinLockRaiseToSynch(&Lock, &Handle);
+        Ok &= Require(KeGetCurrentIrql() == SYNCH_LEVEL,
+                      "RaiseToSynch variant raises to SYNCH_LEVEL");
+        KeReleaseInStackQueuedSpinLock(&Handle);
+    }
+
+    /* Phase B: KTHREAD shape + per-pthread current-thread registration. */
+    {
+        KTHREAD Thread;
+
+        Ok &= Require(KeGetCurrentThread() == NULL,
+                      "before registration, KeGetCurrentThread is NULL");
+        KeRegisterCurrentThread(&Thread);
+        Ok &= Require(KeGetCurrentThread() == &Thread,
+                      "after registration, KeGetCurrentThread yields the supplied PKTHREAD");
+        Ok &= Require(Thread.KernelApcDisable == 0,
+                      "registered thread starts with KernelApcDisable == 0");
+        Ok &= Require(Thread.SpecialApcDisable == 0,
+                      "registered thread starts with SpecialApcDisable == 0");
+        Ok &= Require(Thread.ApcsDelivered == 0,
+                      "registered thread starts with no APCs delivered");
+
+        /* Smoke-check that the per-thread spinlock fields are usable. */
+        {
+            KLOCK_QUEUE_HANDLE Handle;
+
+            KeAcquireInStackQueuedSpinLockRaiseToSynch(&Thread.ThreadLock, &Handle);
+            KeReleaseInStackQueuedSpinLock(&Handle);
+        }
+#if (NTOS_USER_NTDDI_VERSION < NTOS_USER_NTDDI_WIN8)
+        {
+            KLOCK_QUEUE_HANDLE Handle;
+
+            KeAcquireInStackQueuedSpinLockRaiseToSynch(&Thread.ApcQueueLock, &Handle);
+            KeReleaseInStackQueuedSpinLock(&Handle);
+        }
+#endif
+
+        KeUnregisterCurrentThread();
+        Ok &= Require(KeGetCurrentThread() == NULL,
+                      "after unregistration, KeGetCurrentThread is NULL again");
+    }
+
     return Ok ? 0 : 1;
 }
