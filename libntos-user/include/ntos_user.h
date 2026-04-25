@@ -187,6 +187,77 @@ void NTAPI KeRegisterCurrentThread(PKTHREAD Thread);
 void NTAPI KeUnregisterCurrentThread(void);
 PKTHREAD NTAPI KeGetCurrentThread(void);
 
+/* APC primitives.
+ *
+ * KAPC carries the kernel routine the dispatcher will run plus the
+ * normal/system arguments. KeInsertQueueApc adds it to the target
+ * thread's ApcState queue under the appropriate per-thread lock; once
+ * a queued APC's target thread reaches a drain point
+ * (KiDispatchPendingApc), the kernel routine fires exactly once and the
+ * thread's ApcsDelivered counter ticks.
+ *
+ * Layout subset: only the fields the lock-sync harness actually
+ * inspects. KAPC_ENVIRONMENT is the field that selects
+ * KAPC_STATE_ENVIRONMENT vs ATTACHED_ENVIRONMENT in the real kernel;
+ * we always run in OriginalApcEnvironment for the harness. */
+typedef enum _KAPC_ENVIRONMENT {
+    OriginalApcEnvironment = 0,
+    AttachedApcEnvironment = 1,
+    CurrentApcEnvironment = 2,
+    InsertApcEnvironment = 3
+} KAPC_ENVIRONMENT;
+
+typedef enum _KPROCESSOR_MODE {
+    KernelProcessorMode = 0,
+    UserProcessorMode = 1
+} KPROCESSOR_MODE;
+
+struct _KAPC;
+typedef void (NTAPI *PKKERNEL_ROUTINE)(struct _KAPC *Apc,
+                                       void **NormalRoutine,
+                                       void **NormalContext,
+                                       void **SystemArgument1,
+                                       void **SystemArgument2);
+typedef void (NTAPI *PKRUNDOWN_ROUTINE)(struct _KAPC *Apc);
+typedef void (NTAPI *PKNORMAL_ROUTINE)(void *NormalContext,
+                                       void *SystemArgument1,
+                                       void *SystemArgument2);
+
+typedef struct _KAPC {
+    /* Singly-linked queue link, pushed onto KAPC_STATE::ApcListHead[mode]. */
+    struct _KAPC *Next;
+    PKTHREAD Thread;
+    KAPC_ENVIRONMENT ApcStateIndex;
+    KPROCESSOR_MODE ApcMode;
+    BOOLEAN Inserted;
+    PKKERNEL_ROUTINE KernelRoutine;
+    PKRUNDOWN_ROUTINE RundownRoutine;
+    PKNORMAL_ROUTINE NormalRoutine;
+    void *NormalContext;
+    void *SystemArgument1;
+    void *SystemArgument2;
+} KAPC, *PKAPC;
+
+void NTAPI KeInitializeApc(PKAPC Apc,
+                           PKTHREAD Thread,
+                           KAPC_ENVIRONMENT Environment,
+                           PKKERNEL_ROUTINE KernelRoutine,
+                           PKRUNDOWN_ROUTINE RundownRoutine,
+                           PKNORMAL_ROUTINE NormalRoutine,
+                           KPROCESSOR_MODE ApcMode,
+                           void *NormalContext);
+
+BOOLEAN NTAPI KeInsertQueueApc(PKAPC Apc,
+                               void *SystemArgument1,
+                               void *SystemArgument2,
+                               KPROCESSOR_MODE Mode);
+
+/* Drain all pending kernel-mode APCs queued against the *current* thread.
+ * In the real kernel this fires implicitly on IRQL drop / KiCheckForKernelApcDelivery;
+ * the harness exposes it explicitly so tests can deterministically pin
+ * delivery boundaries. Returns the number of APCs that ran. */
+ULONG NTAPI KiDispatchPendingApc(KPROCESSOR_MODE Mode);
+
 typedef struct _IO_STATUS_BLOCK {
     union {
         NTSTATUS Status;

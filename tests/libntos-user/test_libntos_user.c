@@ -186,5 +186,66 @@ main(void)
                       "after unregistration, KeGetCurrentThread is NULL again");
     }
 
+    /* Phase C: single-threaded APC insert + dispatch. */
+    {
+        KTHREAD Thread;
+        KAPC Apc1, Apc2;
+        static int NormalCalls;
+        static int LastSeen;
+
+        void NTAPI NormalRoutine(void *Ctx, void *S1, void *S2)
+        {
+            (void)S1; (void)S2;
+            NormalCalls++;
+            LastSeen = (int)(ULONG_PTR)Ctx;
+        }
+
+        NormalCalls = 0;
+        LastSeen = -1;
+
+        KeRegisterCurrentThread(&Thread);
+
+        KeInitializeApc(&Apc1, &Thread, OriginalApcEnvironment,
+                        NULL, NULL, NormalRoutine, KernelProcessorMode,
+                        (void *)(ULONG_PTR)0x11);
+        KeInitializeApc(&Apc2, &Thread, OriginalApcEnvironment,
+                        NULL, NULL, NormalRoutine, KernelProcessorMode,
+                        (void *)(ULONG_PTR)0x22);
+
+        Ok &= Require(KeInsertQueueApc(&Apc1, NULL, NULL, KernelProcessorMode),
+                      "KeInsertQueueApc accepts a fresh APC");
+        Ok &= Require(Apc1.Inserted == TRUE,
+                      "inserted APC reports Inserted == TRUE");
+        Ok &= Require(Thread.ApcState.KernelApcPending == TRUE,
+                      "queueing a kernel APC sets KernelApcPending");
+
+        Ok &= Require(KeInsertQueueApc(&Apc1, NULL, NULL, KernelProcessorMode) == FALSE,
+                      "double-insert of the same APC is rejected");
+
+        Ok &= Require(KeInsertQueueApc(&Apc2, NULL, NULL, KernelProcessorMode),
+                      "second distinct APC queues alongside the first");
+
+        {
+            ULONG Drained = KiDispatchPendingApc(KernelProcessorMode);
+            Ok &= Require(Drained == 2,
+                          "KiDispatchPendingApc drains both queued APCs");
+        }
+        Ok &= Require(NormalCalls == 2,
+                      "both NormalRoutine bodies ran exactly once each");
+        Ok &= Require(LastSeen == 0x22,
+                      "APCs are dispatched FIFO (Apc2's context wins)");
+        Ok &= Require(Thread.ApcsDelivered == 2,
+                      "ApcsDelivered tracks delivered APCs");
+        Ok &= Require(Thread.ApcState.KernelApcPending == FALSE,
+                      "KernelApcPending clears once the queue is empty");
+        Ok &= Require(Apc1.Inserted == FALSE && Apc2.Inserted == FALSE,
+                      "delivered APCs report Inserted == FALSE");
+
+        Ok &= Require(KiDispatchPendingApc(KernelProcessorMode) == 0,
+                      "dispatching a drained queue is a no-op");
+
+        KeUnregisterCurrentThread();
+    }
+
     return Ok ? 0 : 1;
 }

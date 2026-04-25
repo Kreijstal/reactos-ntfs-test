@@ -10,6 +10,7 @@ SRCS = \
 	ke/irql.c \
 	ke/spinlock.c \
 	ke/thread.c \
+	ke/apc.c \
 	io/device.c \
 	io/irp.c
 
