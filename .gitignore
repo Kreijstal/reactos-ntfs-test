@@ -9,6 +9,9 @@ userspace/stubs/ntfs.h
 *.a
 tests/libntos-user/test_libntos_user
 tests/libntos-user/test_apc_stress
+tests/libntos-user/test_suspend_stress
+tests/libntos-user/test_suspend_stress_win8
+libntos-user/.win8-objs/
 tools/pe-loader/ntos_pe_loader
 userspace/test_*
 !userspace/test_*.c

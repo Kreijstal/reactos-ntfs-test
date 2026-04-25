@@ -21,6 +21,7 @@ void
 NTAPI
 KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State)
 {
+    Event->Tag = KObjectTagEvent;
     pthread_mutex_init(&Event->Mutex, NULL);
     pthread_cond_init(&Event->Cond, NULL);
     Event->Type = Type;
@@ -71,24 +72,50 @@ KeResetEvent(PKEVENT Event)
     return PreviousState;
 }
 
-NTSTATUS
+void
 NTAPI
-KeWaitForSingleObject(PVOID Object,
-                      KWAIT_REASON WaitReason,
-                      MODE WaitMode,
-                      BOOLEAN Alertable,
-                      PLARGE_INTEGER Timeout OPTIONAL)
+KeInitializeSemaphore(PKSEMAPHORE Semaphore, LONG Count, LONG Limit)
 {
-    PKEVENT Event = Object;
+    Semaphore->Tag = KObjectTagSemaphore;
+    pthread_mutex_init(&Semaphore->Mutex, NULL);
+    pthread_cond_init(&Semaphore->Cond, NULL);
+    Semaphore->Count = Count;
+    Semaphore->Limit = Limit;
+}
+
+LONG
+NTAPI
+KeReleaseSemaphore(PKSEMAPHORE Semaphore,
+                   LONG Increment,
+                   LONG Adjustment,
+                   BOOLEAN Wait)
+{
+    LONG PreviousCount;
+
+    (void)Increment;
+    (void)Wait;
+
+    pthread_mutex_lock(&Semaphore->Mutex);
+    PreviousCount = Semaphore->Count;
+    Semaphore->Count += Adjustment;
+    /* Cap at Limit, matching the kernel's STATUS_SEMAPHORE_LIMIT_EXCEEDED
+     * contract — we elide raising the status here (harness-only) but we
+     * preserve the cap so wait counts stay bounded. */
+    if (Semaphore->Count > Semaphore->Limit)
+        Semaphore->Count = Semaphore->Limit;
+    /* Wake every waiter; each will recheck Count > 0 under the lock and
+     * decrement, so per-call decrement semantics are preserved. */
+    pthread_cond_broadcast(&Semaphore->Cond);
+    pthread_mutex_unlock(&Semaphore->Mutex);
+
+    return PreviousCount;
+}
+
+static NTSTATUS
+WaitForEvent(PKEVENT Event, PLARGE_INTEGER Timeout)
+{
     NTSTATUS Status = STATUS_SUCCESS;
     int WaitResult = 0;
-
-    (void)WaitReason;
-    (void)WaitMode;
-    (void)Alertable;
-
-    if (!Event)
-        return STATUS_INVALID_PARAMETER;
 
     pthread_mutex_lock(&Event->Mutex);
     while (!Event->Signaled && WaitResult == 0)
@@ -116,4 +143,67 @@ KeWaitForSingleObject(PVOID Object,
 
     pthread_mutex_unlock(&Event->Mutex);
     return Status;
+}
+
+static NTSTATUS
+WaitForSemaphore(PKSEMAPHORE Semaphore, PLARGE_INTEGER Timeout)
+{
+    NTSTATUS Status = STATUS_SUCCESS;
+    int WaitResult = 0;
+
+    pthread_mutex_lock(&Semaphore->Mutex);
+    while (Semaphore->Count <= 0 && WaitResult == 0)
+    {
+        if (Timeout && Timeout->QuadPart < 0)
+        {
+            struct timespec Ts;
+
+            clock_gettime(CLOCK_REALTIME, &Ts);
+            TimespecAddRelative100ns(&Ts, Timeout->QuadPart);
+            WaitResult = pthread_cond_timedwait(&Semaphore->Cond,
+                                                &Semaphore->Mutex, &Ts);
+        }
+        else
+        {
+            WaitResult = pthread_cond_wait(&Semaphore->Cond, &Semaphore->Mutex);
+        }
+    }
+
+    if (WaitResult == ETIMEDOUT)
+        Status = STATUS_UNSUCCESSFUL;
+    else if (WaitResult != 0)
+        Status = STATUS_UNSUCCESSFUL;
+    else
+        Semaphore->Count--;
+
+    pthread_mutex_unlock(&Semaphore->Mutex);
+    return Status;
+}
+
+NTSTATUS
+NTAPI
+KeWaitForSingleObject(PVOID Object,
+                      KWAIT_REASON WaitReason,
+                      MODE WaitMode,
+                      BOOLEAN Alertable,
+                      PLARGE_INTEGER Timeout OPTIONAL)
+{
+    KOBJECT_TAG Tag;
+
+    (void)WaitReason;
+    (void)WaitMode;
+    (void)Alertable;
+
+    if (!Object)
+        return STATUS_INVALID_PARAMETER;
+
+    /* KEVENT and KSEMAPHORE both have KOBJECT_TAG as the first field;
+     * dispatch on it to pick the right backend (the real kernel routes
+     * via DISPATCHER_HEADER::Type). */
+    Tag = *(KOBJECT_TAG *)Object;
+
+    if (Tag == KObjectTagSemaphore)
+        return WaitForSemaphore((PKSEMAPHORE)Object, Timeout);
+
+    return WaitForEvent((PKEVENT)Object, Timeout);
 }

@@ -80,17 +80,48 @@ typedef struct _UNICODE_STRING {
     WCHAR *Buffer;
 } UNICODE_STRING, *PUNICODE_STRING;
 
+/* Tag-discriminated dispatcher object so KeWaitForSingleObject can route
+ * to the right backend (KEVENT vs KSEMAPHORE) without callers having to
+ * use a separate wait routine per object type. The real kernel routes
+ * via DISPATCHER_HEADER::Type; we keep a parallel tag with the same
+ * intent. */
+typedef enum _KOBJECT_TAG {
+    KObjectTagEvent = 0,
+    KObjectTagSemaphore = 1
+} KOBJECT_TAG;
+
 typedef struct _KEVENT {
+    KOBJECT_TAG Tag;
     pthread_mutex_t Mutex;
     pthread_cond_t Cond;
     EVENT_TYPE Type;
     BOOLEAN Signaled;
 } KEVENT, *PKEVENT;
 
+/* KSEMAPHORE: counted wait object. KeWaitForSingleObject decrements
+ * Count by one and returns once Count > 0. KeReleaseSemaphore increments
+ * by Adjustment and wakes that many waiters; the previous count is
+ * returned. Limit caps the maximum count, matching the kernel's
+ * STATUS_SEMAPHORE_LIMIT_EXCEEDED contract. */
+typedef struct _KSEMAPHORE {
+    KOBJECT_TAG Tag;
+    pthread_mutex_t Mutex;
+    pthread_cond_t Cond;
+    LONG Count;
+    LONG Limit;
+} KSEMAPHORE, *PKSEMAPHORE;
+
 void NTAPI KeInitializeEvent(PKEVENT Event, EVENT_TYPE Type, BOOLEAN State);
 LONG NTAPI KeSetEvent(PKEVENT Event, LONG Increment, BOOLEAN Wait);
 void NTAPI KeClearEvent(PKEVENT Event);
 LONG NTAPI KeResetEvent(PKEVENT Event);
+
+void NTAPI KeInitializeSemaphore(PKSEMAPHORE Semaphore, LONG Count, LONG Limit);
+LONG NTAPI KeReleaseSemaphore(PKSEMAPHORE Semaphore,
+                              LONG Increment,
+                              LONG Adjustment,
+                              BOOLEAN Wait);
+
 NTSTATUS NTAPI KeWaitForSingleObject(PVOID Object,
                                      KWAIT_REASON WaitReason,
                                      MODE WaitMode,
@@ -161,6 +192,10 @@ typedef struct _KAPC_STATE {
     BOOLEAN UserApcPending;
 } KAPC_STATE, *PKAPC_STATE;
 
+/* Forward declarations needed for the suspend-mechanism fields; the
+ * full KAPC type appears further down. */
+struct _KAPC;
+
 typedef struct _KTHREAD {
     /* Always-present fields, layout-stable across NTDDI versions for the
      * subset libntos-user models. */
@@ -174,10 +209,49 @@ typedef struct _KTHREAD {
 #if (NTOS_USER_NTDDI_VERSION < NTOS_USER_NTDDI_WIN8)
     KSPIN_LOCK ApcQueueLock;
 #endif
+    /* Suspend mechanism. Microsoft replaced the pre-Win8 KSEMAPHORE
+     * (counting wait, multiple suspend calls each unblock by an explicit
+     * KeReleaseSemaphore) with a NotificationEvent (binary signal/clear
+     * — a single SetEvent releases all waiters regardless of suspend
+     * depth). The harness carries both layouts so the kernel port can
+     * be validated against either. See KipSuspend / KipResume below. */
+#if (NTOS_USER_NTDDI_VERSION < NTOS_USER_NTDDI_WIN8)
+    KSEMAPHORE SuspendSemaphore;
+    struct _KAPC *SuspendApcSlot;       /* SuspendApc — embedded by name */
+#else
+    KEVENT SuspendEvent;
+    struct _KAPC *SchedulerApcSlot;     /* SchedulerApc — embedded by name */
+#endif
+    LONG SuspendCount;
     /* Test-only bookkeeping — count of APCs delivered to this thread so
      * the harness can assert that all queued APCs ran exactly once. */
     LONG ApcsDelivered;
 } KTHREAD, *PKTHREAD;
+
+/* Initialise the suspend-mechanism pair appropriate for this NTDDI
+ * layout. Idempotent — safe to call from KeRegisterCurrentThread. */
+void NTAPI KipInitializeSuspend(PKTHREAD Thread);
+
+/* Suspend / resume helpers that hide the layout difference from
+ * callers. Semantic note (deliberately preserved, not papered over):
+ *
+ *   - Pre-WIN8 (KSEMAPHORE): each KipSuspend bumps the semaphore count
+ *     by one; each KipResume decrements by one. Suspend depth is
+ *     tracked implicitly by the semaphore.
+ *
+ *   - WIN8+ (KEVENT NotificationEvent): KipSuspend explicitly bumps
+ *     SuspendCount and clears the event; KipResume decrements
+ *     SuspendCount and, when it hits zero, signals the event a single
+ *     time — that single signal releases all waiters, matching what
+ *     Microsoft's Win8 KeSuspendThread/KeResumeThread does.
+ *
+ * The harness must observe both behaviours, not gloss over them. */
+void NTAPI KipSuspend(PKTHREAD Target);
+void NTAPI KipResume(PKTHREAD Target);
+NTSTATUS NTAPI KipWaitWhileSuspended(PKTHREAD Self);
+
+ULONG NTAPI KeSuspendThread(PKTHREAD Thread);
+ULONG NTAPI KeResumeThread(PKTHREAD Thread);
 
 /* Register the calling pthread as a "kernel thread" for the harness.
  * After this returns, KeGetCurrentThread() yields the supplied PKTHREAD,
