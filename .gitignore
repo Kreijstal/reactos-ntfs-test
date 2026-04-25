@@ -8,6 +8,7 @@ userspace/stubs/ntfs.h
 *.o
 *.a
 tests/libntos-user/test_libntos_user
+tests/libntos-user/test_apc_stress
 tools/pe-loader/ntos_pe_loader
 userspace/test_*
 !userspace/test_*.c

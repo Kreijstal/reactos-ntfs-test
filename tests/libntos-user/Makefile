@@ -5,14 +5,21 @@ CPPFLAGS += -I$(ROOT)/libntos-user/include
 LDFLAGS += -pthread
 LDLIBS += $(ROOT)/libntos-user/libntos-user.a
 
-TARGET = test_libntos_user
+TARGETS = test_libntos_user test_apc_stress
 
-.PHONY: all clean
+.PHONY: all clean run
 
-all: $(TARGET)
+all: $(TARGETS)
 
-$(TARGET): test_libntos_user.c $(ROOT)/libntos-user/libntos-user.a $(ROOT)/libntos-user/include/ntos_user.h
+test_libntos_user: test_libntos_user.c $(ROOT)/libntos-user/libntos-user.a $(ROOT)/libntos-user/include/ntos_user.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $< $(LDLIBS) $(LDFLAGS)
 
+test_apc_stress: test_apc_stress.c $(ROOT)/libntos-user/libntos-user.a $(ROOT)/libntos-user/include/ntos_user.h
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $< $(LDLIBS) $(LDFLAGS)
+
+run: $(TARGETS)
+	./test_libntos_user
+	./test_apc_stress
+
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGETS)
