@@ -529,12 +529,14 @@ static int enum_streams(PDEVICE_EXTENSION Vcb, ULONGLONG MftIndex,
 /* ---- parser unit tests ---- */
 
 static void check_parse(const char *input, NTSTATUS expected_status,
-                        const char *expected_name, const char *expected_stream)
+                        const char *expected_name, const char *expected_stream,
+                        NTFS_STREAM_TYPE expected_type)
 {
     WCHAR buf[600];
     WCHAR wexp_name[600];
     WCHAR wexp_stream[600];
     UNICODE_STRING Name, Stream;
+    NTFS_STREAM_TYPE Type;
     NTSTATUS Status;
     int len;
 
@@ -543,12 +545,20 @@ static void check_parse(const char *input, NTSTATUS expected_status,
     Name.Length = (USHORT)(len * sizeof(WCHAR));
     Name.MaximumLength = Name.Length + sizeof(WCHAR);
 
-    Status = NtfsParseStreamPath(&Name, &Stream);
+    Status = NtfsParseStreamPath(&Name, &Stream, &Type);
 
     if (Status != expected_status)
     {
         printf("  FAIL: parse '%s': status 0x%x != expected 0x%x\n",
                input, (unsigned)Status, (unsigned)expected_status);
+        g_failures++;
+        return;
+    }
+
+    if (NT_SUCCESS(expected_status) && Type != expected_type)
+    {
+        printf("  FAIL: parse '%s': stream type %d != expected %d\n",
+               input, (int)Type, (int)expected_type);
         g_failures++;
         return;
     }
@@ -584,6 +594,12 @@ static void check_parse(const char *input, NTSTATUS expected_status,
 #ifndef STATUS_OBJECT_NAME_INVALID
 #define STATUS_OBJECT_NAME_INVALID ((NTSTATUS)0xC0000033L)
 #endif
+#ifndef STATUS_FILE_IS_A_DIRECTORY
+#define STATUS_FILE_IS_A_DIRECTORY ((NTSTATUS)0xC00000BAL)
+#endif
+#ifndef STATUS_NOT_A_DIRECTORY
+#define STATUS_NOT_A_DIRECTORY ((NTSTATUS)0xC0000103L)
+#endif
 
 static void test_parser(void)
 {
@@ -592,32 +608,55 @@ static void test_parser(void)
 
     printf("\n=== Phase 1: NtfsParseStreamPath unit tests ===\n");
 
-    check_parse("\\dir\\file.txt", STATUS_SUCCESS, "\\dir\\file.txt", NULL);
-    check_parse("\\dir\\file.txt:Str", STATUS_SUCCESS, "\\dir\\file.txt:Str", "Str");
-    check_parse("\\dir\\file.txt:Str:$DATA", STATUS_SUCCESS, "\\dir\\file.txt:Str", "Str");
-    check_parse("\\dir\\file.txt:Str:$data", STATUS_SUCCESS, "\\dir\\file.txt:Str", "Str");
-    check_parse("\\dir\\file.txt::$DATA", STATUS_SUCCESS, "\\dir\\file.txt", NULL);
-    check_parse("file:x:$DATA", STATUS_SUCCESS, "file:x", "x");
-    check_parse("relative\\file:x", STATUS_SUCCESS, "relative\\file:x", "x");
+    check_parse("\\dir\\file.txt", STATUS_SUCCESS, "\\dir\\file.txt", NULL, NtfsStreamTypeData);
+    check_parse("\\dir\\file.txt:Str", STATUS_SUCCESS, "\\dir\\file.txt:Str", "Str", NtfsStreamTypeData);
+    check_parse("\\dir\\file.txt:Str:$DATA", STATUS_SUCCESS, "\\dir\\file.txt:Str", "Str", NtfsStreamTypeData);
+    check_parse("\\dir\\file.txt:Str:$data", STATUS_SUCCESS, "\\dir\\file.txt:Str", "Str", NtfsStreamTypeData);
+    check_parse("\\dir\\file.txt::$DATA", STATUS_SUCCESS, "\\dir\\file.txt", NULL, NtfsStreamTypeDefaultData);
+    check_parse("\\dir\\file.txt::$data", STATUS_SUCCESS, "\\dir\\file.txt", NULL, NtfsStreamTypeDefaultData);
+    check_parse("file:x:$DATA", STATUS_SUCCESS, "file:x", "x", NtfsStreamTypeData);
+    check_parse("relative\\file:x", STATUS_SUCCESS, "relative\\file:x", "x", NtfsStreamTypeData);
 
-    check_parse("file:", STATUS_OBJECT_NAME_INVALID, NULL, NULL);
-    check_parse("file::", STATUS_OBJECT_NAME_INVALID, NULL, NULL);
-    check_parse("file:a:b", STATUS_OBJECT_NAME_INVALID, NULL, NULL);
-    check_parse("file:a:b:c", STATUS_OBJECT_NAME_INVALID, NULL, NULL);
-    check_parse("file::$INDEX_ALLOCATION", STATUS_OBJECT_NAME_INVALID, NULL, NULL);
-    check_parse("file:s:$INDEX_ALLOCATION", STATUS_OBJECT_NAME_INVALID, NULL, NULL);
-    check_parse("di:r\\file", STATUS_OBJECT_NAME_INVALID, NULL, NULL);
-    check_parse("file:st*r", STATUS_OBJECT_NAME_INVALID, NULL, NULL);
-    check_parse("file:st?r", STATUS_OBJECT_NAME_INVALID, NULL, NULL);
+    /* $INDEX_ALLOCATION - the directory stream.  Both spellings (empty
+     * name and $I30) normalize to the plain path, case-insensitively. */
+    check_parse("\\d\\sub::$INDEX_ALLOCATION", STATUS_SUCCESS, "\\d\\sub", NULL, NtfsStreamTypeIndexAllocation);
+    check_parse("sub:$I30:$INDEX_ALLOCATION", STATUS_SUCCESS, "sub", NULL, NtfsStreamTypeIndexAllocation);
+    check_parse("sub:$i30:$index_allocation", STATUS_SUCCESS, "sub", NULL, NtfsStreamTypeIndexAllocation);
+    check_parse("sub::$index_allocation", STATUS_SUCCESS, "sub", NULL, NtfsStreamTypeIndexAllocation);
+    /* ...but only those two names; anything else is invalid. */
+    check_parse("sub:s:$INDEX_ALLOCATION", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("sub:$I3:$INDEX_ALLOCATION", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("sub:$I300:$INDEX_ALLOCATION", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    /* "$I30" without a type suffix is just a named $DATA stream. */
+    check_parse("file:$I30", STATUS_SUCCESS, "file:$I30", "$I30", NtfsStreamTypeData);
+    check_parse("file:$I30:$DATA", STATUS_SUCCESS, "file:$I30", "$I30", NtfsStreamTypeData);
+
+    check_parse("file:", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("file::", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("file:a:b", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("file:a:b:c", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("di:r\\file", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("file:st*r", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("file:st?r", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+
+    /* Every other $TYPE is not openable ([MS-FSCC] 2.1.5). */
+    check_parse("file::$BITMAP", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("file:s:$BITMAP", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("file::$EA", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("file::$ATTRIBUTE_LIST", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("file::$REPARSE_POINT", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("file::$LOGGED_UTILITY_STREAM", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("file::$JUNK", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
+    check_parse("file::$DATA2", STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
 
     /* 255-char stream name is legal, 256 is not. */
     memset(longname, 0, sizeof(longname));
     strcpy(longname, "f:");
     for (i = 0; i < 255; i++) longname[2 + i] = 'a';
-    check_parse(longname, STATUS_SUCCESS, longname, longname + 2);
+    check_parse(longname, STATUS_SUCCESS, longname, longname + 2, NtfsStreamTypeData);
     longname[2 + 255] = 'a';
     longname[2 + 256] = '\0';
-    check_parse(longname, STATUS_OBJECT_NAME_INVALID, NULL, NULL);
+    check_parse(longname, STATUS_OBJECT_NAME_INVALID, NULL, NULL, NtfsStreamTypeData);
 }
 
 /* ---- main ---- */
@@ -875,6 +914,15 @@ int main(int argc, char *argv[])
             { "\\ads.txt:Stream:$BAD",    STATUS_OBJECT_NAME_INVALID, NULL, 0 },
             { "\\subdir:Stream",          STATUS_OBJECT_NAME_INVALID, NULL, 0 },
             { "\\subdir",                 STATUS_SUCCESS, NULL,     0 },
+            /* Typed opens: the directory stream opens the directory, both
+             * spellings, any case; a file target is not a directory; the
+             * explicit default $DATA stream of a directory doesn't exist. */
+            { "\\subdir::$INDEX_ALLOCATION",      STATUS_SUCCESS, NULL, 0 },
+            { "\\subdir:$I30:$INDEX_ALLOCATION",  STATUS_SUCCESS, NULL, 0 },
+            { "\\subdir:$i30:$index_allocation",  STATUS_SUCCESS, NULL, 0 },
+            { "\\subdir:x:$INDEX_ALLOCATION",     STATUS_OBJECT_NAME_INVALID, NULL, 0 },
+            { "\\ads.txt::$INDEX_ALLOCATION",     STATUS_NOT_A_DIRECTORY, NULL, 0 },
+            { "\\subdir::$DATA",                  STATUS_FILE_IS_A_DIRECTORY, NULL, 0 },
         };
         unsigned c;
         PNTFS_FCB FirstStreamFcb = NULL;
@@ -884,6 +932,7 @@ int main(int argc, char *argv[])
         {
             WCHAR pbuf[600];
             UNICODE_STRING Name, StreamPart;
+            NTFS_STREAM_TYPE StreamKind;
             PNTFS_FCB Fcb = NULL, ParentFcb = NULL;
             int plen;
 
@@ -892,11 +941,32 @@ int main(int argc, char *argv[])
             Name.Length = (USHORT)(plen * sizeof(WCHAR));
             Name.MaximumLength = Name.Length + sizeof(WCHAR);
 
-            Status = NtfsParseStreamPath(&Name, &StreamPart);
+            Status = NtfsParseStreamPath(&Name, &StreamPart, &StreamKind);
             if (NT_SUCCESS(Status))
             {
                 Status = NtfsGetFCBForFile(&Vcb, &ParentFcb, &Fcb, pbuf, FALSE);
                 if (ParentFcb) NtfsReleaseFCB(&Vcb, ParentFcb);
+            }
+
+            /* Mirror NtfsCreateFile's post-open typed-stream routing:
+             * $INDEX_ALLOCATION demands a directory, an explicit "::$DATA"
+             * a non-directory. */
+            if (NT_SUCCESS(Status) && Fcb != NULL)
+            {
+                if (StreamKind == NtfsStreamTypeIndexAllocation &&
+                    !NtfsFCBIsDirectory(Fcb))
+                {
+                    NtfsReleaseFCB(&Vcb, Fcb);
+                    Fcb = NULL;
+                    Status = STATUS_NOT_A_DIRECTORY;
+                }
+                else if (StreamKind == NtfsStreamTypeDefaultData &&
+                         NtfsFCBIsDirectory(Fcb))
+                {
+                    NtfsReleaseFCB(&Vcb, Fcb);
+                    Fcb = NULL;
+                    Status = STATUS_FILE_IS_A_DIRECTORY;
+                }
             }
 
             if (Status != cases[c].expect)
@@ -972,6 +1042,75 @@ int main(int argc, char *argv[])
 
         if (PlainFcb) NtfsReleaseFCB(&Vcb, PlainFcb);
         if (FirstStreamFcb) NtfsReleaseFCB(&Vcb, FirstStreamFcb);
+    }
+
+    /* ---- Phase 6b: typed directory opens ---- */
+    printf("\n=== Phase 6b: typed $INDEX_ALLOCATION / default-$DATA opens ===\n");
+    {
+        WCHAR tbuf[64];
+        UNICODE_STRING TName, TStream;
+        NTFS_STREAM_TYPE TKind;
+        PNTFS_FCB DirFcb = NULL, TypedFcb = NULL, ParentFcb = NULL;
+        NTSTATUS Status2;
+        int tlen;
+
+        /* The create path normalizes the name before the walk, so a typed
+         * directory open must land on the very same FCB as a plain open. */
+        Status = NtfsGetFCBForFile(&Vcb, &ParentFcb, &DirFcb, L"\\subdir", FALSE);
+        if (ParentFcb) { NtfsReleaseFCB(&Vcb, ParentFcb); ParentFcb = NULL; }
+        CHECK(NT_SUCCESS(Status) && DirFcb != NULL && NtfsFCBIsDirectory(DirFcb),
+              "plain open of \\subdir (0x%x)", (unsigned)Status);
+
+        ascii_to_wchar("\\subdir:$I30:$INDEX_ALLOCATION", tbuf, &tlen);
+        TName.Buffer = tbuf;
+        TName.Length = (USHORT)(tlen * sizeof(WCHAR));
+        TName.MaximumLength = TName.Length + sizeof(WCHAR);
+
+        Status2 = NtfsParseStreamPath(&TName, &TStream, &TKind);
+        if (NT_SUCCESS(Status2))
+        {
+            Status2 = NtfsGetFCBForFile(&Vcb, &ParentFcb, &TypedFcb, tbuf, FALSE);
+            if (ParentFcb) { NtfsReleaseFCB(&Vcb, ParentFcb); ParentFcb = NULL; }
+        }
+        CHECK(NT_SUCCESS(Status2) && TKind == NtfsStreamTypeIndexAllocation &&
+              TypedFcb != NULL && TypedFcb == DirFcb,
+              "typed dir open shares the plain dir FCB (0x%x)", (unsigned)Status2);
+
+        if (TypedFcb) NtfsReleaseFCB(&Vcb, TypedFcb);
+        if (DirFcb) NtfsReleaseFCB(&Vcb, DirFcb);
+
+        /* Raw (unnormalized) names through the FCB walk exercise the
+         * defensive re-parse and target-kind checks in NtfsDirFindFile -
+         * the path internal callers take. */
+        TypedFcb = NULL;
+        Status = NtfsGetFCBForFile(&Vcb, &ParentFcb, &TypedFcb, L"\\ads.txt::$INDEX_ALLOCATION", FALSE);
+        CHECK(Status == STATUS_NOT_A_DIRECTORY,
+              "raw \\ads.txt::$INDEX_ALLOCATION -> STATUS_NOT_A_DIRECTORY (0x%x)", (unsigned)Status);
+        if (TypedFcb) { NtfsReleaseFCB(&Vcb, TypedFcb); TypedFcb = NULL; }
+
+        Status = NtfsGetFCBForFile(&Vcb, &ParentFcb, &TypedFcb, L"\\subdir::$DATA", FALSE);
+        CHECK(Status == STATUS_FILE_IS_A_DIRECTORY,
+              "raw \\subdir::$DATA -> STATUS_FILE_IS_A_DIRECTORY (0x%x)", (unsigned)Status);
+        if (TypedFcb) { NtfsReleaseFCB(&Vcb, TypedFcb); TypedFcb = NULL; }
+
+        Status = NtfsGetFCBForFile(&Vcb, &ParentFcb, &TypedFcb, L"\\subdir::$INDEX_ALLOCATION", FALSE);
+        CHECK(NT_SUCCESS(Status) && TypedFcb != NULL &&
+              NtfsFCBIsDirectory(TypedFcb) &&
+              wcscmp(TypedFcb->PathName, L"\\subdir") == 0 &&
+              TypedFcb->Stream[0] == 0,
+              "raw \\subdir::$INDEX_ALLOCATION opens the directory (0x%x)", (unsigned)Status);
+        if (ParentFcb) { NtfsReleaseFCB(&Vcb, ParentFcb); ParentFcb = NULL; }
+        if (TypedFcb) { NtfsReleaseFCB(&Vcb, TypedFcb); TypedFcb = NULL; }
+
+        Status = NtfsGetFCBForFile(&Vcb, &ParentFcb, &TypedFcb, L"\\subdir:bogus:$INDEX_ALLOCATION", FALSE);
+        CHECK(Status == STATUS_OBJECT_NAME_INVALID,
+              "raw \\subdir:bogus:$INDEX_ALLOCATION -> STATUS_OBJECT_NAME_INVALID (0x%x)", (unsigned)Status);
+        if (TypedFcb) { NtfsReleaseFCB(&Vcb, TypedFcb); TypedFcb = NULL; }
+
+        Status = NtfsGetFCBForFile(&Vcb, &ParentFcb, &TypedFcb, L"\\ads.txt:s1:$BITMAP", FALSE);
+        CHECK(Status == STATUS_OBJECT_NAME_INVALID,
+              "raw \\ads.txt:s1:$BITMAP -> STATUS_OBJECT_NAME_INVALID (0x%x)", (unsigned)Status);
+        if (TypedFcb) { NtfsReleaseFCB(&Vcb, TypedFcb); TypedFcb = NULL; }
     }
 
     /* ---- Phase 7: stream deletion ---- */
