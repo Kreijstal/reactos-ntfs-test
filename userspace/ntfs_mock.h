@@ -64,6 +64,9 @@ typedef intptr_t  LONG_PTR;
 #define NTAPI
 #define FASTCALL
 #define FORCEINLINE static inline
+#ifndef UNREFERENCED_PARAMETER
+#define UNREFERENCED_PARAMETER(P) ((void)(P))
+#endif
 
 /* Status codes */
 #define STATUS_SUCCESS              ((NTSTATUS)0x00000000)
@@ -81,6 +84,7 @@ typedef intptr_t  LONG_PTR;
 #define STATUS_CANT_WAIT            ((NTSTATUS)0xC00000D8)
 #define STATUS_DISK_CORRUPT_ERROR     ((NTSTATUS)0xC0000032)
 #define STATUS_DISK_FULL              ((NTSTATUS)0xC000007F)
+#define STATUS_LOG_FILE_FULL          ((NTSTATUS)0xC0000188)
 #define STATUS_FILE_CORRUPT_ERROR    ((NTSTATUS)0xC0000102)
 #define STATUS_OBJECT_NAME_INVALID   ((NTSTATUS)0xC0000033)
 #define STATUS_OBJECT_PATH_NOT_FOUND ((NTSTATUS)0xC000003A)
@@ -91,6 +95,10 @@ typedef intptr_t  LONG_PTR;
 #define STATUS_USER_MAPPED_FILE      ((NTSTATUS)0xC0000243)
 #define STATUS_FILE_IS_A_DIRECTORY   ((NTSTATUS)0xC00000BA)
 #define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035)
+#define STATUS_NOT_A_REPARSE_POINT   ((NTSTATUS)0xC0000275)
+#define STATUS_IO_REPARSE_DATA_INVALID ((NTSTATUS)0xC0000278)
+#define STATUS_OBJECTID_NOT_FOUND    ((NTSTATUS)0xC00002F0)
+#define STATUS_INVALID_DEVICE_REQUEST ((NTSTATUS)0xC0000010)
 
 #define NT_SUCCESS(Status)  (((NTSTATUS)(Status)) >= 0)
 
@@ -138,6 +146,13 @@ typedef struct _LIST_ENTRY {
     _Blink->Flink = _Flink; \
     _Flink->Blink = _Blink; \
 }
+static inline PLIST_ENTRY RemoveHeadList(PLIST_ENTRY ListHead) { \
+    PLIST_ENTRY _Entry = (ListHead)->Flink; \
+    PLIST_ENTRY _Flink = _Entry->Flink; \
+    (ListHead)->Flink = _Flink; \
+    _Flink->Blink = (ListHead); \
+    return _Entry; \
+}
 
 /* Spin lock (no-op in userspace) */
 typedef ULONG KSPIN_LOCK, *PKSPIN_LOCK;
@@ -157,6 +172,19 @@ typedef struct _ERESOURCE { int dummy; } ERESOURCE, *PERESOURCE;
 #define ExAcquireResourceExclusiveLite(R, W) (TRUE)
 #define ExAcquireResourceSharedLite(R, W) (TRUE)
 #define ExReleaseResourceLite(R)
+
+/* Interlocked ops (single-threaded harness: plain non-atomic emulation) */
+static inline PVOID _MockInterlockedExchangePointer(PVOID volatile *Dst, PVOID Val)
+{ PVOID Old = *Dst; *Dst = Val; return Old; }
+#define InterlockedExchangePointer(Dst, Val) \
+    _MockInterlockedExchangePointer((PVOID volatile *)(Dst), (PVOID)(Val))
+static inline LONG _MockInterlockedExchange(LONG volatile *Dst, LONG Val)
+{ LONG Old = *Dst; *Dst = Val; return Old; }
+#define InterlockedExchange(Dst, Val) _MockInterlockedExchange((LONG volatile *)(Dst), (LONG)(Val))
+static inline LONG _MockInterlockedIncrement(LONG volatile *V) { return ++(*V); }
+static inline LONG _MockInterlockedDecrement(LONG volatile *V) { return --(*V); }
+#define InterlockedIncrement(V) _MockInterlockedIncrement((LONG volatile *)(V))
+#define InterlockedDecrement(V) _MockInterlockedDecrement((LONG volatile *)(V))
 
 /* Lookaside list */
 typedef struct _NPAGED_LOOKASIDE_LIST {
@@ -218,6 +246,13 @@ static inline void RtlInitUnicodeString(PUNICODE_STRING Dst, PCWSTR Src)
         Dst->Length = Dst->MaximumLength = 0;
         Dst->Buffer = NULL;
     }
+}
+
+static inline void RtlInitEmptyUnicodeString(PUNICODE_STRING Dst, PWCHAR Buffer, USHORT MaximumLength)
+{
+    Dst->Buffer = Buffer;
+    Dst->Length = 0;
+    Dst->MaximumLength = MaximumLength;
 }
 
 static inline void RtlFreeUnicodeString(PUNICODE_STRING S)
@@ -310,7 +345,23 @@ static inline void FsRtlInitializeLargeMcb(PLARGE_MCB Mcb, int PoolType)
     memset(Mcb, 0, sizeof(*Mcb));
 }
 #define FsRtlUninitializeLargeMcb(M)
-#define FsRtlTruncateLargeMcb(M, V)
+static inline void _FsRtlTruncateLargeMcb(PLARGE_MCB M, LONGLONG V)
+{
+    /* Remove all entries with Vbn >= V, and trim partial entries */
+    ULONG i;
+    for (i = 0; i < M->Count; i++) {
+        if (M->Entries[i].Vbn >= V) {
+            M->Count = i;
+            return;
+        }
+        if (M->Entries[i].Vbn + M->Entries[i].Count > V) {
+            M->Entries[i].Count = V - M->Entries[i].Vbn;
+            M->Count = i + 1;
+            return;
+        }
+    }
+}
+#define FsRtlTruncateLargeMcb(M, V) _FsRtlTruncateLargeMcb(M, V)
 
 static inline BOOLEAN FsRtlAddLargeMcbEntry(PLARGE_MCB M, LONGLONG Vbn, LONGLONG Lbn, LONGLONG Count)
 {
@@ -368,8 +419,11 @@ static inline BOOLEAN FsRtlAddLargeMcbEntry(PLARGE_MCB M, LONGLONG Vbn, LONGLONG
         }
     }
 
-    if (M->Count >= 1024)
-        return TRUE;
+    if (M->Count >= 1024) {
+        fprintf(stderr, "PANIC: FsRtlAddLargeMcbEntry: MCB overflow (%u entries), Vbn=%lld Lbn=%lld Count=%lld\n",
+                M->Count, (long long)Vbn, (long long)Lbn, (long long)Count);
+        abort();
+    }
 
     /* Make room and insert at position 'ins'. */
     for (i = M->Count; i > ins; i--)
@@ -381,6 +435,59 @@ static inline BOOLEAN FsRtlAddLargeMcbEntry(PLARGE_MCB M, LONGLONG Vbn, LONGLONG
     return TRUE;
 }
 
+static inline void FsRtlRemoveLargeMcbEntry(PLARGE_MCB M, LONGLONG Vbn, LONGLONG Count)
+{
+    /* Remove the range [Vbn, Vbn+Count) from the MCB, splitting runs that
+     * straddle the boundaries.  This mirrors FsRtlRemoveLargeMcbEntry: it
+     * does NOT renumber surviving VCNs, so the resulting MCB may have a
+     * VCN gap where the removed range used to live (which our retrieval-
+     * pointer walker and ConvertLargeMCBToDataRuns both tolerate as a
+     * sparse hole). */
+    ULONG i;
+    LONGLONG EndVbn = Vbn + Count;
+    for (i = 0; i < M->Count; ) {
+        LONGLONG eVbn = M->Entries[i].Vbn;
+        LONGLONG eEnd = eVbn + M->Entries[i].Count;
+        if (eEnd <= Vbn || eVbn >= EndVbn) { i++; continue; }
+        if (eVbn >= Vbn && eEnd <= EndVbn) {
+            /* Fully inside the removed range — drop the entry. */
+            ULONG j;
+            for (j = i; j + 1 < M->Count; j++)
+                M->Entries[j] = M->Entries[j + 1];
+            M->Count--;
+            continue;
+        }
+        if (eVbn < Vbn && eEnd > EndVbn) {
+            /* Entry straddles both ends — split into two. */
+            ULONG j;
+            if (M->Count >= 1024) return;
+            for (j = M->Count; j > i + 1; j--)
+                M->Entries[j] = M->Entries[j - 1];
+            M->Entries[i + 1].Vbn = EndVbn;
+            M->Entries[i + 1].Lbn = (M->Entries[i].Lbn == -1) ? -1
+                                    : M->Entries[i].Lbn + (EndVbn - eVbn);
+            M->Entries[i + 1].Count = eEnd - EndVbn;
+            M->Entries[i].Count = Vbn - eVbn;
+            M->Count++;
+            return;
+        }
+        if (eVbn < Vbn) {
+            /* Trim tail */
+            M->Entries[i].Count = Vbn - eVbn;
+            i++;
+            continue;
+        }
+        /* eEnd > EndVbn: trim head */
+        {
+            LONGLONG delta = EndVbn - eVbn;
+            if (M->Entries[i].Lbn != -1) M->Entries[i].Lbn += delta;
+            M->Entries[i].Vbn = EndVbn;
+            M->Entries[i].Count -= delta;
+            i++;
+        }
+    }
+}
+
 static inline BOOLEAN FsRtlLookupLargeMcbEntry(PLARGE_MCB M, LONGLONG Vbn,
     PLONGLONG Lbn, PLONGLONG CountFromLbn, PLONGLONG StartingLbn,
     PLONGLONG CountFromStartingLbn, PULONG Index)
@@ -389,9 +496,15 @@ static inline BOOLEAN FsRtlLookupLargeMcbEntry(PLARGE_MCB M, LONGLONG Vbn,
     for (i = 0; i < M->Count; i++) {
         if (Vbn >= M->Entries[i].Vbn && Vbn < M->Entries[i].Vbn + M->Entries[i].Count) {
             LONGLONG off = Vbn - M->Entries[i].Vbn;
-            if (Lbn) *Lbn = M->Entries[i].Lbn + off;
+            LONGLONG entryLbn = M->Entries[i].Lbn;
+            /* Sparse/hole entries carry Lbn == -1; the "+off into a hole" is
+             * nonsensical so we return -1 verbatim.  Earlier versions of this
+             * mock computed (-1 + off) which masked hole vs. real-run confusion
+             * in callers.  Kernel FsRtl returns -1 for any Vbn that lands in
+             * a sparse entry regardless of offset. */
+            if (Lbn) *Lbn = (entryLbn == -1) ? -1 : entryLbn + off;
             if (CountFromLbn) *CountFromLbn = M->Entries[i].Count - off;
-            if (StartingLbn) *StartingLbn = M->Entries[i].Lbn;
+            if (StartingLbn) *StartingLbn = entryLbn;
             if (CountFromStartingLbn) *CountFromStartingLbn = M->Entries[i].Count;
             if (Index) *Index = i;
             return TRUE;
@@ -417,6 +530,11 @@ static inline BOOLEAN FsRtlGetNextLargeMcbEntry(PLARGE_MCB M, ULONG Index,
     *Lbn = M->Entries[Index].Lbn;
     *Count = M->Entries[Index].Count;
     return TRUE;
+}
+
+static inline ULONG FsRtlNumberOfRunsInLargeMcb(PLARGE_MCB M)
+{
+    return M->Count;
 }
 
 /* FsRtl name matching */
@@ -473,6 +591,20 @@ typedef struct _CACHE_MANAGER_CALLBACKS { void *a, *b, *c, *d; } CACHE_MANAGER_C
 
 #define STATUS_PENDING ((NTSTATUS)0x00000103)
 
+/* FSCTL retrieval-pointer types (normally in xdk/iotypes.h) */
+typedef struct _STARTING_VCN_INPUT_BUFFER {
+    LARGE_INTEGER StartingVcn;
+} STARTING_VCN_INPUT_BUFFER, *PSTARTING_VCN_INPUT_BUFFER;
+
+typedef struct _RETRIEVAL_POINTERS_BUFFER {
+    ULONG ExtentCount;
+    LARGE_INTEGER StartingVcn;
+    struct {
+        LARGE_INTEGER NextVcn;
+        LARGE_INTEGER Lcn;
+    } Extents[1];
+} RETRIEVAL_POINTERS_BUFFER, *PRETRIEVAL_POINTERS_BUFFER;
+
 /* IRP / IO types */
 typedef struct _IO_STACK_LOCATION { int dummy; } IO_STACK_LOCATION, *PIO_STACK_LOCATION;
 typedef struct _WORK_QUEUE_ITEM { LIST_ENTRY List; void *WorkerRoutine; PVOID Parameter; } WORK_QUEUE_ITEM;
@@ -483,6 +615,14 @@ typedef struct _FSRTL_COMMON_FCB_HEADER {
     LARGE_INTEGER AllocationSize; LARGE_INTEGER FileSize; LARGE_INTEGER ValidDataLength;
 } FSRTL_COMMON_FCB_HEADER;
 typedef int LOCK_OPERATION;
+
+/* FILE_LOCK stub (used in NTFS_FCB) */
+typedef struct _FILE_LOCK { int dummy; } FILE_LOCK, *PFILE_LOCK;
+#define FsRtlInitializeFileLock(L, C, U) memset((L), 0, sizeof(*(L)))
+#define FsRtlUninitializeFileLock(L)
+
+/* NOTIFY_SYNC stub (used in DEVICE_EXTENSION for FsRtlNotify* dir-change pkg) */
+typedef struct _NOTIFY_SYNC { int dummy; } NOTIFY_SYNC, *PNOTIFY_SYNC;
 
 /* Device/File/IRP stubs (opaque pointers in parsing code) */
 typedef struct _SECTION_OBJECT_POINTERS { PVOID DataSectionObject, SharedCacheMap, ImageSectionObject; } SECTION_OBJECT_POINTERS, *PSECTION_OBJECT_POINTERS;
@@ -495,7 +635,11 @@ typedef struct _FILE_OBJECT {
     ULONG Flags;
     SECTION_OBJECT_POINTERS SectionObjectPointer_storage;
     PSECTION_OBJECT_POINTERS SectionObjectPointer;
+    struct _FILE_OBJECT *RelatedFileObject;
 } FILE_OBJECT, *PFILE_OBJECT;
+#ifndef OBJ_NAME_PATH_SEPARATOR
+#define OBJ_NAME_PATH_SEPARATOR ((WCHAR)L'\\')
+#endif
 typedef struct _VPB { int dummy; } VPB, *PVPB;
 typedef struct _IRP { int dummy; } IRP, *PIRP;
 /* DRIVER_DISPATCH/DRIVER_INITIALIZE: DDK forward declaration annotations.
@@ -567,6 +711,32 @@ static inline WCHAR *_mock_wcsrchr(const WCHAR *s, WCHAR c)
     while (*s) { if (*s == c) last = s; s++; }
     return (WCHAR*)last;
 }
+/* glibc's wcscpy/wcscat/wcsncpy operate on 4-byte wchar_t; with the driver's
+ * 2-byte WCHAR they truncate at the first character whose neighbour is NUL
+ * (e.g. "\a..." copies as just "\").  Provide 2-byte versions. */
+#define wcscpy(d,s) _mock_wcscpy(d,s)
+#define wcscat(d,s) _mock_wcscat(d,s)
+#define wcsncpy(d,s,n) _mock_wcsncpy(d,s,n)
+static inline WCHAR *_mock_wcscpy(WCHAR *d, const WCHAR *s)
+{
+    WCHAR *r = d;
+    while ((*d++ = *s++) != 0) ;
+    return r;
+}
+static inline WCHAR *_mock_wcscat(WCHAR *d, const WCHAR *s)
+{
+    WCHAR *r = d;
+    while (*d) d++;
+    while ((*d++ = *s++) != 0) ;
+    return r;
+}
+static inline WCHAR *_mock_wcsncpy(WCHAR *d, const WCHAR *s, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n && s[i]; i++) d[i] = s[i];
+    for (; i < n; i++) d[i] = 0;
+    return d;
+}
 
 /* Debug output */
 #define DPRINT(fmt, ...)  /* silent */
@@ -609,6 +779,129 @@ static inline WCHAR *_mock_wcsrchr(const WCHAR *s, WCHAR c)
 /* Pack pragmas — redirect to GCC packed attribute via stub headers */
 /* Create stub pshpack1.h and poppack.h if they don't exist */
 
+/* REPARSE_DATA_BUFFER / FILE_OBJECTID_BUFFER — normally in xdk/iotypes.h, but
+ * the mock blocks the kernel headers, so supply just the pieces reparse.c and
+ * objid.c actually reference. */
+typedef struct _REPARSE_DATA_BUFFER {
+    ULONG ReparseTag;
+    USHORT ReparseDataLength;
+    USHORT Reserved;
+    union {
+        struct {
+            USHORT SubstituteNameOffset;
+            USHORT SubstituteNameLength;
+            USHORT PrintNameOffset;
+            USHORT PrintNameLength;
+            ULONG Flags;
+            WCHAR PathBuffer[1];
+        } SymbolicLinkReparseBuffer;
+        struct {
+            USHORT SubstituteNameOffset;
+            USHORT SubstituteNameLength;
+            USHORT PrintNameOffset;
+            USHORT PrintNameLength;
+            WCHAR PathBuffer[1];
+        } MountPointReparseBuffer;
+        struct {
+            UCHAR DataBuffer[1];
+        } GenericReparseBuffer;
+    };
+} REPARSE_DATA_BUFFER, *PREPARSE_DATA_BUFFER;
+#ifndef REPARSE_DATA_BUFFER_HEADER_SIZE
+#define REPARSE_DATA_BUFFER_HEADER_SIZE   FIELD_OFFSET(REPARSE_DATA_BUFFER, GenericReparseBuffer)
+#endif
+#ifndef MAXIMUM_REPARSE_DATA_BUFFER_SIZE
+#define MAXIMUM_REPARSE_DATA_BUFFER_SIZE  (16 * 1024)
+#endif
+
+typedef struct _FILE_OBJECTID_BUFFER {
+    UCHAR ObjectId[16];
+    union {
+        struct {
+            UCHAR BirthVolumeId[16];
+            UCHAR BirthObjectId[16];
+            UCHAR DomainId[16];
+        };
+        UCHAR ExtendedInfo[48];
+    };
+} FILE_OBJECTID_BUFFER, *PFILE_OBJECTID_BUFFER;
+
+/* USN journal types / constants (from xdk/iotypes.h, blocked by mock) */
+typedef LONGLONG USN;
+#ifndef MAXLONGLONG
+#define MAXLONGLONG ((LONGLONG)0x7FFFFFFFFFFFFFFFLL)
+#endif
+
+typedef struct _USN_RECORD {
+    ULONG RecordLength;
+    USHORT MajorVersion;
+    USHORT MinorVersion;
+    ULONGLONG FileReferenceNumber;
+    ULONGLONG ParentFileReferenceNumber;
+    USN Usn;
+    LARGE_INTEGER TimeStamp;
+    ULONG Reason;
+    ULONG SourceInfo;
+    ULONG SecurityId;
+    ULONG FileAttributes;
+    USHORT FileNameLength;
+    USHORT FileNameOffset;
+    WCHAR FileName[1];
+} USN_RECORD, *PUSN_RECORD;
+
+typedef struct _USN_JOURNAL_DATA {
+    ULONGLONG UsnJournalID;
+    USN FirstUsn;
+    USN NextUsn;
+    USN LowestValidUsn;
+    USN MaxUsn;
+    ULONGLONG MaximumSize;
+    ULONGLONG AllocationDelta;
+} USN_JOURNAL_DATA, *PUSN_JOURNAL_DATA;
+
+typedef struct _CREATE_USN_JOURNAL_DATA {
+    ULONGLONG MaximumSize;
+    ULONGLONG AllocationDelta;
+} CREATE_USN_JOURNAL_DATA, *PCREATE_USN_JOURNAL_DATA;
+
+typedef struct _READ_USN_JOURNAL_DATA {
+    USN StartUsn;
+    ULONG ReasonMask;
+    ULONG ReturnOnlyOnClose;
+    ULONGLONG Timeout;
+    ULONGLONG BytesToWaitFor;
+    ULONGLONG UsnJournalID;
+} READ_USN_JOURNAL_DATA, *PREAD_USN_JOURNAL_DATA;
+
+typedef struct _MFT_ENUM_DATA {
+    ULONGLONG StartFileReferenceNumber;
+    USN LowUsn;
+    USN HighUsn;
+} MFT_ENUM_DATA, *PMFT_ENUM_DATA;
+
+#define USN_REASON_DATA_OVERWRITE        (0x00000001)
+#define USN_REASON_DATA_EXTEND           (0x00000002)
+#define USN_REASON_DATA_TRUNCATION       (0x00000004)
+#define USN_REASON_NAMED_DATA_OVERWRITE  (0x00000010)
+#define USN_REASON_NAMED_DATA_EXTEND     (0x00000020)
+#define USN_REASON_NAMED_DATA_TRUNCATION (0x00000040)
+#define USN_REASON_FILE_CREATE           (0x00000100)
+#define USN_REASON_FILE_DELETE           (0x00000200)
+#define USN_REASON_EA_CHANGE             (0x00000400)
+#define USN_REASON_SECURITY_CHANGE       (0x00000800)
+#define USN_REASON_RENAME_OLD_NAME       (0x00001000)
+#define USN_REASON_RENAME_NEW_NAME       (0x00002000)
+#define USN_REASON_INDEXABLE_CHANGE      (0x00004000)
+#define USN_REASON_BASIC_INFO_CHANGE     (0x00008000)
+#define USN_REASON_HARD_LINK_CHANGE      (0x00010000)
+#define USN_REASON_COMPRESSION_CHANGE    (0x00020000)
+#define USN_REASON_ENCRYPTION_CHANGE     (0x00040000)
+#define USN_REASON_OBJECT_ID_CHANGE      (0x00080000)
+#define USN_REASON_REPARSE_POINT_CHANGE  (0x00100000)
+#define USN_REASON_STREAM_CHANGE         (0x00200000)
+#define USN_REASON_TRANSACTED_CHANGE     (0x00400000)
+#define USN_REASON_CLOSE                 (0x80000000)
+
 /* Disk I/O - to be provided by test harness */
 NTSTATUS NtfsReadDisk(PDEVICE_OBJECT DeviceObject,
                       LONGLONG StartingOffset,
@@ -623,14 +916,13 @@ static inline BOOLEAN MmCanFileBeTruncated(PSECTION_OBJECT_POINTERS S, PLARGE_IN
     return TRUE;
 }
 
-/* MmFlushForWrite stub — no cache to flush in userspace */
-static inline BOOLEAN MmFlushForWrite(PSECTION_OBJECT_POINTERS S, PLARGE_INTEGER NewSize)
-{
-    return TRUE;
-}
+/* MMFLUSH_TYPE enum — must be defined before MmFlushImageSection */
+typedef ULONG MMFLUSH_TYPE;
+#define MmFlushForDelete 1
+#define MmFlushForWrite  2
 
 /* MmFlushImageSection / MmForceSectionClosed — no Mm subsystem in userspace */
-static inline BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS S, ULONG FlushType)
+static inline BOOLEAN MmFlushImageSection(PSECTION_OBJECT_POINTERS S, MMFLUSH_TYPE FlushType)
 {
     return TRUE;
 }
@@ -664,3 +956,29 @@ static inline BOOLEAN CcPurgeCacheSection(PSECTION_OBJECT_POINTERS S, PLARGE_INT
 #include <ntfs.h>
 
 #endif /* _NTFS_MOCK_H_ */
+
+/* ---- additions for driver head-sync (2026-07-05, chkdsk work) ---- */
+#ifndef STATUS_NO_MORE_FILES
+#define STATUS_NO_MORE_FILES         ((NTSTATUS)0x80000006)
+#endif
+#ifndef STATUS_NO_SUCH_FILE
+#define STATUS_NO_SUCH_FILE          ((NTSTATUS)0xC000000F)
+#endif
+#ifndef STATUS_CANNOT_DELETE
+#define STATUS_CANNOT_DELETE         ((NTSTATUS)0xC0000121)
+#endif
+#ifndef STATUS_DIRECTORY_NOT_EMPTY
+#define STATUS_DIRECTORY_NOT_EMPTY   ((NTSTATUS)0xC0000101)
+#endif
+#ifndef STATUS_TOO_MANY_LINKS
+#define STATUS_TOO_MANY_LINKS        ((NTSTATUS)0xC0000265)
+#endif
+#ifndef STATUS_NOT_A_DIRECTORY
+#define STATUS_NOT_A_DIRECTORY       ((NTSTATUS)0xC0000103)
+#endif
+#ifndef MAXUSHORT
+#define MAXUSHORT                    0xffff
+#endif
+#ifndef RTL_CONSTANT_STRING
+#define RTL_CONSTANT_STRING(s) { sizeof(s) - sizeof((s)[0]), sizeof(s), (PWSTR)(s) }
+#endif
