@@ -109,6 +109,70 @@ test-attribute-list-migrate: test_attribute_list_migrate
 	rm -f /tmp/test_attribute_list_migrate.img
 	./test_attribute_list_migrate
 
+TEST_ATTRLIST_NONRES = test_attrlist_nonresident
+test_attrlist_nonresident: test_attrlist_nonresident.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
+	$(CC) $(CFLAGS) -O0 -o $@ test_attrlist_nonresident.c $(NTFS_SRCS)
+
+test-attrlist-nonresident: test_attrlist_nonresident
+	rm -f /tmp/test_attrlist_nonresident.img
+	./test_attrlist_nonresident
+
+# Repro of the on-target undeletable-spilled-hardlinks bug against the real
+# captured partition image (read-only; writes go to an in-memory COW overlay).
+test_hlt_delete: test_hlt_delete.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
+	$(CC) $(CFLAGS) -O0 -o $@ test_hlt_delete.c $(NTFS_SRCS)
+
+test-hlt-delete: test_hlt_delete
+	./test_hlt_delete /tmp/hlt_part1.img
+
+# Hardlink lifecycle regression: two link groups (8.3 + long POSIX names) in
+# one directory, spilling the base record and splitting the dir index, then
+# deleting every name through the cleanup.c call shape; LinkCount asserted
+# after every create and delete.
+test_hardlink_groups: test_hardlink_groups.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
+	$(CC) $(CFLAGS) -O0 -o $@ test_hardlink_groups.c $(NTFS_SRCS)
+
+test-hardlink-groups: test_hardlink_groups chk_image
+	rm -f /tmp/test_hardlink_groups.img
+	./test_hardlink_groups
+	./chk_image /tmp/test_hardlink_groups.img
+	./chk_image /tmp/test_hardlink_groups.img.full
+	@if command -v ntfsls >/dev/null; then \
+	    ntfsls -F /tmp/test_hardlink_groups.img >/dev/null && echo "ntfsls end-state: OK"; \
+	    ntfsls -F /tmp/test_hardlink_groups.img.full | grep -q "LongNameAliasNumber22" && echo "ntfsls max-fill: OK"; \
+	fi
+	@if command -v ntfsinfo >/dev/null; then \
+	    for n in t tgt2 tc; do \
+	        ntfsinfo -F "$$n" -f /tmp/test_hardlink_groups.img.full >/dev/null || exit 1; \
+	    done; echo "ntfsinfo max-fill records: OK"; \
+	fi
+
+# pacman tzdata shape (Bug 3): many hard-link groups whose targets carry
+# resident $DATA, so the base record is near-full when the first link
+# arrives; plus the hl2 shape (Bug 1): t + 40 short + 40 long links deleted
+# in readdir order with per-step openability/index assertions.
+test_pacman_linkgroups: test_pacman_linkgroups.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
+	$(CC) $(CFLAGS) -O0 -o $@ test_pacman_linkgroups.c $(NTFS_SRCS)
+
+test-pacman-linkgroups: test_pacman_linkgroups chk_image
+	rm -f /tmp/test_pacman_linkgroups.img
+	./test_pacman_linkgroups
+	./chk_image /tmp/test_pacman_linkgroups.img
+
+# Poisoned-hl2 evidence image (Bug 1/2): enumeration of the captured
+# C:\msys64\tmp\hl2 directory (40 fully-spilled POSIX names) must be
+# well-formed, every name openable, and rm-style delete must drain it.
+# Read-only: all writes go to the in-memory COW overlay.
+test_hl2_poisoned: test_hl2_poisoned.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
+	$(CC) $(CFLAGS) -O0 -o $@ test_hl2_poisoned.c $(NTFS_SRCS)
+
+test-hl2-poisoned: test_hl2_poisoned
+	./test_hl2_poisoned /tmp/hl2_part.img
+
+# Consistency-check an arbitrary existing image with the ntfslib checker.
+chk_image: chk_image.c $(CHKDSK_SRC) $(CHKDSK_HDRS) $(MKNTFS_OBJS)
+	gcc -O2 -g -Wall -Wno-multichar -I$(MKNTFS_DIR) -o $@ chk_image.c $(CHKDSK_SRC) $(MKNTFS_OBJS)
+
 # mkntfs portable formatter sources (compiled WITHOUT the mock header)
 MKNTFS_DIR = $(REACTOS_DIR)/sdk/lib/fslib/ntfslib
 MKNTFS_SRCS = $(MKNTFS_DIR)/mkntfs.c $(MKNTFS_DIR)/attrdef.c $(MKNTFS_DIR)/upcase.c

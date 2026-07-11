@@ -292,10 +292,34 @@ static inline NTSTATUS RtlUpcaseUnicodeString(PUNICODE_STRING Dst, PCUNICODE_STR
     return STATUS_SUCCESS;
 }
 
+/* Real(ish) 8.3 validity check: base of 1-8 chars, at most one dot, extension
+ * of 0-3 chars, DOS-legal charset.  The always-TRUE stub hid the driver\'s
+ * name-namespace policy (NTFS_FILE_NAME_WIN32_AND_DOS vs POSIX) from tests. */
 static inline BOOLEAN RtlIsNameLegalDOS8Dot3(PCUNICODE_STRING Name, void *OemName, PBOOLEAN Spaces)
 {
+    ULONG n = Name->Length / sizeof(WCHAR);
+    ULONG i, dot = (ULONG)-1;
+    (void)OemName;
     if (Spaces) *Spaces = FALSE;
-    return TRUE;
+    if (n == 0 || n > 12) return FALSE;
+    for (i = 0; i < n; i++) {
+        WCHAR c = Name->Buffer[i];
+        if (c == L'.') {
+            if (dot != (ULONG)-1) return FALSE;   /* only one dot */
+            dot = i;
+            continue;
+        }
+        if (c == L' ') { if (Spaces) *Spaces = TRUE; return FALSE; }
+        if (c < 0x20 || c > 0x7E) return FALSE;
+        if (c == L'"' || c == L'*' || c == L'+' || c == L',' || c == L';' ||
+            c == L'<' || c == L'=' || c == L'>' || c == L'?' || c == L'[' ||
+            c == L']' || c == L'|' || c == L'\\' || c == L'/' || c == L':')
+            return FALSE;
+    }
+    if (dot == (ULONG)-1)
+        return n <= 8;
+    if (dot == 0 || dot > 8) return FALSE;
+    return (n - dot - 1) <= 3;
 }
 
 static inline BOOLEAN RtlEqualUnicodeString(PCUNICODE_STRING S1, PCUNICODE_STRING S2, BOOLEAN CaseInsensitive)
@@ -541,7 +565,9 @@ static inline ULONG FsRtlNumberOfRunsInLargeMcb(PLARGE_MCB M)
 static inline BOOLEAN FsRtlIsNameInExpression(PUNICODE_STRING Expr, PUNICODE_STRING Name,
     BOOLEAN IgnoreCase, PWCHAR UpcaseTable)
 {
-    /* Simplified: just compare directly */
+    /* Simplified: bare "*" matches everything (enumeration), else exact. */
+    if (Expr->Length == sizeof(WCHAR) && Expr->Buffer[0] == L'*')
+        return TRUE;
     return RtlCompareUnicodeString(Expr, Name, IgnoreCase) == 0;
 }
 
@@ -676,7 +702,10 @@ typedef LONGLONG LONG64;
 #ifndef ULONG_MAX
 #define ULONG_MAX 0xFFFFFFFFUL
 #endif
-#define MAXULONG ULONG_MAX
+/* NT's MAXULONG is always 32-bit 0xffffffff; glibc's ULONG_MAX is the
+ * 64-bit unsigned long max, which silently breaks `(ULONG)x == MAXULONG`
+ * sentinel comparisons in the driver sources. */
+#define MAXULONG 0xffffffff
 
 #define ALIGN_UP(size, type) ALIGN_UP_BY(size, sizeof(type))
 #define NT_ASSERT ASSERT

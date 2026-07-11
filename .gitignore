@@ -15,3 +15,5 @@ libntos-user/.win8-objs/
 tools/pe-loader/ntos_pe_loader
 userspace/test_*
 !userspace/test_*.c
+userspace/chk_image
+!userspace/chk_image.c
