@@ -298,7 +298,7 @@ int main(int argc, char *argv[])
 
         ULONG firstEntry = 0;
         ULONGLONG foundMft = 0;
-        Status = NtfsFindMftRecord(&Vcb, 5, &searchName, &firstEntry, FALSE, FALSE, &foundMft);
+        Status = NtfsFindMftRecord(&Vcb, 5, &searchName, &firstEntry, FALSE, FALSE, &foundMft, NULL);
         if (!NT_SUCCESS(Status)) {
             char ascii_name[40];
             int k;

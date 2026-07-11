@@ -27,7 +27,6 @@ static size_t wlen(const WCHAR *s) { size_t n=0; while(s[n])n++; return n; }
 
 /* Not in ntfs.h but needed */
 extern PB_TREE_KEY CreateDummyKey(BOOLEAN HasChildNode);
-extern LONG CompareTreeKeys(PB_TREE_KEY Key1, PB_TREE_KEY Key2, BOOLEAN CaseSensitive);
 
 /* Verify sort order of all keys in a node (non-recursive) */
 static int verify_node_sorted(PB_TREE_FILENAME_NODE node, BOOLEAN caseSensitive)
@@ -37,7 +36,7 @@ static int verify_node_sorted(PB_TREE_FILENAME_NODE node, BOOLEAN caseSensitive)
     while (cur) {
         if (prev && !(prev->IndexEntry->Flags & NTFS_INDEX_ENTRY_END) &&
             !(cur->IndexEntry->Flags & NTFS_INDEX_ENTRY_END)) {
-            LONG cmp = CompareTreeKeys(prev, cur, caseSensitive);
+            LONG cmp = CompareTreeKeys(prev, cur, COLLATION_FILE_NAME, caseSensitive);
             if (cmp >= 0) {
                 WCHAR n1[64]={0}, n2[64]={0};
                 memcpy(n1, prev->IndexEntry->FileName.Name, prev->IndexEntry->FileName.NameLength*2);

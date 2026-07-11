@@ -319,7 +319,7 @@ static NTSTATUS create_file_record(PDEVICE_EXTENSION Vcb,
         FileRecord->Flags |= FRH_DIRECTORY;
 
     NextAttr = (PNTFS_ATTR_RECORD)((ULONG_PTR)FileRecord + FileRecord->AttributeOffset);
-    Status = AddStandardInformation(FileRecord, NextAttr);
+    Status = AddStandardInformation(FileRecord, NextAttr, 0x20 /* ARCHIVE */);
     if (!NT_SUCCESS(Status)) { free(FileRecord); return Status; }
     NextAttr = (PNTFS_ATTR_RECORD)((ULONG_PTR)NextAttr + NextAttr->Length);
 

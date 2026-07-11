@@ -52,6 +52,16 @@ NTSTATUS NtfsReadSectors(IN PDEVICE_OBJECT DevObj, IN ULONG DiskSector,
     return STATUS_NOT_IMPLEMENTED;
 }
 
+NTSTATUS NtfsReadDiskCached(PDEVICE_EXTENSION Vcb, LONGLONG Off, ULONG Len, PUCHAR Buf)
+{
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+NTSTATUS NtfsWriteDiskCached(PDEVICE_EXTENSION Vcb, LONGLONG Off, ULONG Len, const PUCHAR Buf)
+{
+    return STATUS_NOT_IMPLEMENTED;
+}
+
 NTSTATUS NtfsAllocateClusters(PDEVICE_EXTENSION DeviceExt, ULONG FirstDesiredCluster,
                               ULONG DesiredClusters, PULONG FirstAssignedCluster,
                               PULONG AssignedClusters)
