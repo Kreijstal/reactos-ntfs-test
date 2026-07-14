@@ -2,7 +2,10 @@
  * chk_image - run the ntfslib consistency checker over an EXISTING NTFS
  * image (no formatting, read-only unless -f).  Exit 0 = clean.
  *
- *   ./chk_image <image> [-v]
+ *   ./chk_image <image> [-v] [-f] [-o <byte-offset>]
+ *
+ * -o lets the checker run against a partition inside a whole-disk raw
+ * image (no loop device needed): all volume I/O is shifted by the offset.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,16 +16,17 @@
 #include "chkdsk.h"
 
 static int g_fd = -1;
+static ULONGLONG g_base = 0;
 
 static int img_read(void *ctx, ULONGLONG off, void *buf, ULONG len)
 {
     (void)ctx;
-    return (pread(g_fd, buf, len, (off_t)off) == (ssize_t)len) ? 0 : -1;
+    return (pread(g_fd, buf, len, (off_t)(g_base + off)) == (ssize_t)len) ? 0 : -1;
 }
 static int img_write(void *ctx, ULONGLONG off, const void *buf, ULONG len)
 {
     (void)ctx;
-    return (pwrite(g_fd, buf, len, (off_t)off) == (ssize_t)len) ? 0 : -1;
+    return (pwrite(g_fd, buf, len, (off_t)(g_base + off)) == (ssize_t)len) ? 0 : -1;
 }
 static int img_flush(void *ctx) { (void)ctx; return 0; }
 
@@ -34,13 +38,29 @@ int main(int argc, char **argv)
     NTFS_CHK_RESULT r;
     ULONG i;
 
-    if (argc < 2) { fprintf(stderr, "usage: %s <image> [-v]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: %s <image> [-v] [-f] [-o <byte-offset>]\n", argv[0]); return 2; }
 
     g_fd = open(argv[1], O_RDWR);
     if (g_fd < 0) { perror("open"); return 2; }
 
     memset(&opt, 0, sizeof(opt));
-    opt.Verbose = (argc > 2 && !strcmp(argv[2], "-v"));
+    {
+        int a;
+        for (a = 2; a < argc; a++)
+        {
+            if (!strcmp(argv[a], "-v"))
+                opt.Verbose = 1;
+            else if (!strcmp(argv[a], "-f"))
+                opt.FixErrors = 1;
+            else if (!strcmp(argv[a], "-o") && a + 1 < argc)
+                g_base = strtoull(argv[++a], NULL, 0);
+            else
+            {
+                fprintf(stderr, "unknown option '%s'\n", argv[a]);
+                return 2;
+            }
+        }
+    }
 
     NtfsChkVolume(&g_io, &opt, &r);
     printf("chk_image %s: exit=%d scanned=%lu inuse=%lu issues=%lu dirty=%d\n",
