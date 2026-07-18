@@ -504,3 +504,7 @@ win_corpus: win_corpus.c chk_inject.c $(CHKDSK_SRC) $(CHKDSK_HDRS) chk_inject.h 
 	    win_corpus.c chk_inject.c $(CHKDSK_SRC) $(MKNTFS_OBJS)
 
 win-corpus: win_corpus test_format_copy
+
+# chk_image consumes these objects; the rule above expands MKNTFS_OBJS before
+# it is defined, so restate the dependency here where it is visible.
+chk_image: mkntfs.o attrdef.o upcase.o
