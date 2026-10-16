@@ -230,7 +230,7 @@ static NTSTATUS SetupMft(PDEVICE_EXTENSION Vcb)
     /* Create a minimal stub FCB for the volume. IncreaseMftSize accesses
      * Vcb->VolumeFcb->MFTIndex to know which MFT record to update.
      * NTFS_FCB is defined in ntfs.h (typedef struct _FCB { ... } NTFS_FCB). */
-    NTFS_FCB VolumeFcb;
+    static NTFS_FCB VolumeFcb;   /* outlives SetupMft: the Vcb keeps a pointer to it */
     memset(&VolumeFcb, 0, sizeof(NTFS_FCB));
     VolumeFcb.MFTIndex = NTFS_FILE_MFT; /* MFT is always record 0 */
     Vcb->VolumeFcb = (struct _FCB *)&VolumeFcb;

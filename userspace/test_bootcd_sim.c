@@ -997,14 +997,24 @@ static int copy_files(PDEVICE_EXTENSION Vcb, FileEntry *entries, int count)
         /* Read source file */
         struct stat st;
         if (stat(entries[i].source_path, &st) != 0) continue;
+        /* The .lst also names directories (e.g. boot/empty); only regular
+         * files are copied. */
+        if (!S_ISREG(st.st_mode)) continue;
 
         ULONG fsize = (ULONG)st.st_size;
         PUCHAR filedata = (PUCHAR)malloc(fsize);
-        if (!filedata) { failures++; continue; }
+        if (!filedata) {
+            fprintf(stderr, "  FAIL malloc(%u) for '%s'\n", fsize, entries[i].source_path);
+            failures++; continue;
+        }
 
         int fd = open(entries[i].source_path, O_RDONLY);
-        if (fd < 0) { free(filedata); failures++; continue; }
+        if (fd < 0) {
+            fprintf(stderr, "  FAIL open '%s'\n", entries[i].source_path);
+            free(filedata); failures++; continue;
+        }
         if (read(fd, filedata, fsize) != (ssize_t)fsize) {
+            fprintf(stderr, "  FAIL short read of '%s' (%u bytes)\n", entries[i].source_path, fsize);
             close(fd); free(filedata); failures++; continue;
         }
         close(fd);
