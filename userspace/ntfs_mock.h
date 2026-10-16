@@ -966,6 +966,11 @@ typedef struct _READ_USN_JOURNAL_DATA {
     ULONGLONG UsnJournalID;
 } READ_USN_JOURNAL_DATA, *PREAD_USN_JOURNAL_DATA;
 
+typedef struct _DELETE_USN_JOURNAL_DATA {
+    ULONGLONG UsnJournalID;
+    ULONG DeleteFlags;
+} DELETE_USN_JOURNAL_DATA, *PDELETE_USN_JOURNAL_DATA;
+
 typedef struct _MFT_ENUM_DATA {
     ULONGLONG StartFileReferenceNumber;
     USN LowUsn;
