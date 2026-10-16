@@ -17,3 +17,4 @@ userspace/test_*
 !userspace/test_*.c
 userspace/chk_image
 !userspace/chk_image.c
+userspace/out/

@@ -1,32 +1,40 @@
 REACTOS_DIR ?= ../reactos
 NTFS_SRC = $(REACTOS_DIR)/drivers/filesystems/ntfs
 
+# ---------------------------------------------------------------------------
+# Cross-driver gate.  Builds and runs every test against REACTOS_DIR's NTFS
+# driver (ours or upstream's) and prints BUILT+PASS / BUILT+FAIL /
+# NOT-BUILDABLE(missing symbols) per test.  See gate.sh.
+#   make report REACTOS_DIR=~/git/reactos-prebase [REF_DIR=~/git/reactos] [TESTS="test_a test_b"]
+# REF_DIR only labels missing symbols with the file that defines them there.
+# ---------------------------------------------------------------------------
+report:
+	./gate.sh $(if $(REF_DIR),-r $(REF_DIR)) $(REACTOS_DIR) $(TESTS)
+.PHONY: report
+
+# Per-tree generated headers: the patched ntfs.h and the probed API shape.
+# Keyed by the tree's absolute path so two trees never share them.
+TREE_KEY := $(subst /,_,$(patsubst /%,%,$(abspath $(REACTOS_DIR))))
+GEN := out/$(TREE_KEY)/gen
+
 CC = gcc
 CFLAGS = -O2 -g -Wall -Wno-unused-function -Wno-unused-variable \
          -Wno-multichar -Wno-error -Wno-incompatible-pointer-types -Wno-implicit-function-declaration \
          -fshort-wchar \
          -include ntfs_mock.h \
+         -I$(GEN) \
          -Istubs \
          -I$(NTFS_SRC) \
          -I$(REACTOS_DIR)/sdk/include/psdk \
          -I$(REACTOS_DIR)/sdk/include \
          -DSTANDALONE_TEST
 
-# Driver source files (compiled unmodified)
-NTFS_SRCS = $(NTFS_SRC)/attrib.c \
-            $(NTFS_SRC)/btree.c \
-            $(NTFS_SRC)/compress.c \
-            $(NTFS_SRC)/lfs.c \
-            $(NTFS_SRC)/lfslog.c \
-            $(NTFS_SRC)/lfsparse.c \
-            $(NTFS_SRC)/lznt1.c \
-            $(NTFS_SRC)/mft.c \
-            $(NTFS_SRC)/fcb.c \
-            $(NTFS_SRC)/objid.c \
-            $(NTFS_SRC)/quota.c \
-            $(NTFS_SRC)/reparse.c \
-            $(NTFS_SRC)/security.c \
-            $(NTFS_SRC)/usn.c
+# Driver source files (compiled unmodified).  Only the units present in the
+# tree are used: upstream's driver lacks the module files our tree added.
+NTFS_UNITS = attrib btree mft fcb compress lfs lfslog lfsparse lznt1 objid quota \
+             reparse security usn
+NTFS_SRCS = $(wildcard $(addprefix $(NTFS_SRC)/,$(addsuffix .c,$(NTFS_UNITS)))) \
+            upstream_io_shim.c upstream_volbitmap_shim.c
 
 TARGET = ntfs_test
 
@@ -36,8 +44,15 @@ all: $(TARGET)
 # Driver sources will be added once the mock compiles cleanly.
 # Generate a patched ntfs.h that removes DRIVER_DISPATCH/DRIVER_INITIALIZE forward decls
 # Patched copy - remove DRIVER_DISPATCH forward decls
-stubs/ntfs.h: $(NTFS_SRC)/ntfs.h
+stubs/ntfs.h: $(GEN)/ntfs.h $(GEN)/ntfs_features.h
+	@:
+
+$(GEN)/ntfs.h: $(NTFS_SRC)/ntfs.h
+	@mkdir -p $(GEN)
 	sed '/^DRIVER_DISPATCH \|^DRIVER_INITIALIZE \|^FAST_IO_/d' $< > $@
+
+$(GEN)/ntfs_features.h: $(GEN)/ntfs.h ntfs_mock.h probe_features.sh
+	./probe_features.sh $@ $(CC) $(filter-out -O2 -g,$(CFLAGS))
 
 $(TARGET): ntfs_test.c ntfs_mock.h stubs/ntfs.h
 	$(CC) $(CFLAGS) -o $@ ntfs_test.c
@@ -244,6 +259,7 @@ test-fsrtl-filelock-model: test_fsrtl_filelock_model
 	./$(TEST_FSRL_FILELOCK_MODEL)
 
 clean:
+	rm -rf out
 	rm -f $(TARGET) $(TEST_RESIDENT) $(TEST_FMTCOPY) $(TEST_FMTCOPY)_asan $(TEST_ADS) \
 	      $(TEST_BTREE_INMEM) $(TEST_BTREE_SPLIT) $(TEST_SPARSE_WRITE) \
 	      $(TEST_SPARSE_CROSS_HOLE) \

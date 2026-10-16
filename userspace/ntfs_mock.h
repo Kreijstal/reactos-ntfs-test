@@ -678,7 +678,10 @@ typedef struct _IRP { int dummy; } IRP, *PIRP;
 #define ObDereferenceObject(O)
 #define IoSetShareAccess(a,b,c,d)
 #define IoUpdateShareAccess(f, s)
-typedef struct _SHARE_ACCESS { int dummy; } SHARE_ACCESS, *PSHARE_ACCESS;
+typedef struct _SHARE_ACCESS {
+    ULONG OpenCount; ULONG Readers; ULONG Writers; ULONG Deleters;
+    ULONG SharedRead; ULONG SharedWrite; ULONG SharedDelete;
+} SHARE_ACCESS, *PSHARE_ACCESS;
 
 static inline PFILE_OBJECT IoCreateStreamFileObject(PFILE_OBJECT Related, PDEVICE_OBJECT DevObj)
 {
@@ -979,6 +982,128 @@ static inline BOOLEAN CcPurgeCacheSection(PSECTION_OBJECT_POINTERS S, PLARGE_INT
 #ifdef DBG
 #undef DBG
 #endif
+
+/* ---- Types/constants upstream's ntfs.h and core files need ----
+ * Upstream's driver (blockdev.c IO-run engine) declares SAL-annotated
+ * prototypes and embeds PMDL/KEVENT in NTFS_IO_CONTEXT.  None of these are
+ * exercised in userspace: the IO-run engine is replaced by
+ * upstream_io_shim.c.  All definitions are guarded so our tree (which may
+ * define some of them itself) still builds. */
+#ifndef _In_
+#define _In_
+#define _In_opt_
+#define _In_z_
+#define _Out_
+#define _Out_opt_
+#define _Inout_
+#define _Inout_opt_
+#define _Outptr_
+#define _Outptr_opt_
+#define _Out_writes_z_(n)
+#define _Out_writes_bytes_(n)
+#define _In_reads_bytes_(n)
+#define _Must_inspect_result_
+#define _Requires_lock_held_(l)
+#define _Acquires_lock_(l)
+#define _Releases_lock_(l)
+#define _IRQL_requires_max_(l)
+#define _Function_class_(c)
+#define _Dispatch_type_(t)
+#endif
+typedef struct _MDL { struct _MDL *Next; SHORT Size; SHORT MdlFlags; PVOID StartVa; ULONG ByteCount; ULONG ByteOffset; } MDL, *PMDL;
+typedef struct _KEVENT { LONG SignalState; } KEVENT, *PKEVENT;
+#ifndef IRP_MJ_READ
+#define IRP_MJ_READ            0x03
+#define IRP_MJ_WRITE           0x04
+#define IRP_MJ_FLUSH_BUFFERS   0x09
+#endif
+#ifndef STATUS_UNRECOGNIZED_VOLUME
+#define STATUS_UNRECOGNIZED_VOLUME   ((NTSTATUS)0xC000014F)
+#endif
+#ifndef STATUS_UNEXPECTED_IO_ERROR
+#define STATUS_UNEXPECTED_IO_ERROR   ((NTSTATUS)0xC00000E9)
+#endif
+#ifndef C_ASSERT
+#define C_ASSERT(e) _Static_assert(e, #e)
+#endif
+#ifndef RTL_NUMBER_OF
+#define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
+#endif
+#define InsertHeadList(ListHead, Entry) do { \
+    PLIST_ENTRY _Flink = (ListHead)->Flink; \
+    (Entry)->Flink = _Flink; \
+    (Entry)->Blink = (ListHead); \
+    _Flink->Blink = (Entry); \
+    (ListHead)->Flink = (Entry); \
+} while (0)
+/* Resources are no-op acquires that always succeed (see ERESOURCE above), so
+ * every resource the single harness thread "acquired" is held by it. */
+#define ExIsResourceAcquiredExclusiveLite(R) ((BOOLEAN)TRUE)
+#define ExIsResourceAcquiredSharedLite(R) ((ULONG)1)
+/* FSCTL codes and output buffers (xdk/winioctl; blocked with the kernel
+ * headers).  Values are the public CTL_CODE(FILE_DEVICE_FILE_SYSTEM, ...). */
+#ifndef FSCTL_LOCK_VOLUME
+#define FSCTL_LOCK_VOLUME             0x00090018
+#define FSCTL_UNLOCK_VOLUME           0x0009001C
+#define FSCTL_DISMOUNT_VOLUME         0x00090020
+#define FSCTL_IS_VOLUME_MOUNTED       0x00090028
+#define FSCTL_GET_NTFS_VOLUME_DATA    0x00090064
+#define FSCTL_GET_NTFS_FILE_RECORD    0x00090068
+#define FSCTL_GET_VOLUME_BITMAP       0x0009006F
+#define FSCTL_GET_RETRIEVAL_POINTERS  0x00090073
+#define FSCTL_MOVE_FILE               0x00090074
+#define FSCTL_ENUM_USN_DATA           0x000900B3
+#define FSCTL_READ_USN_JOURNAL        0x000900BB
+#define FSCTL_CREATE_USN_JOURNAL      0x000900E7
+#define FSCTL_READ_FILE_USN_DATA      0x000900EB
+#define FSCTL_WRITE_USN_CLOSE_RECORD  0x000900EF
+#define FSCTL_EXTEND_VOLUME           0x000900F0
+#define FSCTL_QUERY_USN_JOURNAL       0x000900F4
+#define FSCTL_DELETE_USN_JOURNAL      0x000900F8
+#endif
+#ifndef _NTFS_VOLUME_DATA_BUFFER_DEFINED
+#define _NTFS_VOLUME_DATA_BUFFER_DEFINED
+typedef struct _NTFS_VOLUME_DATA_BUFFER {
+    LARGE_INTEGER VolumeSerialNumber;
+    LARGE_INTEGER NumberSectors;
+    LARGE_INTEGER TotalClusters;
+    LARGE_INTEGER FreeClusters;
+    LARGE_INTEGER TotalReserved;
+    ULONG BytesPerSector;
+    ULONG BytesPerCluster;
+    ULONG BytesPerFileRecordSegment;
+    ULONG ClustersPerFileRecordSegment;
+    LARGE_INTEGER MftValidDataLength;
+    LARGE_INTEGER MftStartLcn;
+    LARGE_INTEGER Mft2StartLcn;
+    LARGE_INTEGER MftZoneStart;
+    LARGE_INTEGER MftZoneEnd;
+} NTFS_VOLUME_DATA_BUFFER, *PNTFS_VOLUME_DATA_BUFFER;
+typedef struct _NTFS_EXTENDED_VOLUME_DATA {
+    ULONG ByteCount;
+    USHORT MajorVersion;
+    USHORT MinorVersion;
+} NTFS_EXTENDED_VOLUME_DATA, *PNTFS_EXTENDED_VOLUME_DATA;
+typedef struct _NTFS_FILE_RECORD_INPUT_BUFFER {
+    LARGE_INTEGER FileReferenceNumber;
+} NTFS_FILE_RECORD_INPUT_BUFFER, *PNTFS_FILE_RECORD_INPUT_BUFFER;
+typedef struct _NTFS_FILE_RECORD_OUTPUT_BUFFER {
+    LARGE_INTEGER FileReferenceNumber;
+    ULONG FileRecordLength;
+    UCHAR FileRecordBuffer[1];
+} NTFS_FILE_RECORD_OUTPUT_BUFFER, *PNTFS_FILE_RECORD_OUTPUT_BUFFER;
+typedef struct _STARTING_LCN_INPUT_BUFFER {
+    LARGE_INTEGER StartingLcn;
+} STARTING_LCN_INPUT_BUFFER, *PSTARTING_LCN_INPUT_BUFFER;
+typedef struct _VOLUME_BITMAP_BUFFER {
+    LARGE_INTEGER StartingLcn;
+    LARGE_INTEGER BitmapSize;
+    UCHAR Buffer[1];
+} VOLUME_BITMAP_BUFFER, *PVOLUME_BITMAP_BUFFER;
+#endif
+/* Single-threaded harness: critical regions (APC disabling) are no-ops. */
+#define KeEnterCriticalRegion() ((void)0)
+#define KeLeaveCriticalRegion() ((void)0)
 
 /* Now include the patched ntfs.h (with DRIVER_DISPATCH lines removed) */
 #undef NTFS_H
