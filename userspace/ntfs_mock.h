@@ -874,6 +874,13 @@ typedef GUID UUID;
 /* Opaque to the driver units the harness builds */
 typedef PVOID PSECURITY_DESCRIPTOR;
 typedef struct _ACCESS_STATE *PACCESS_STATE;
+typedef struct _FILE_FULL_EA_INFORMATION {
+    ULONG NextEntryOffset;
+    UCHAR Flags;
+    UCHAR EaNameLength;
+    USHORT EaValueLength;
+    CHAR EaName[1];
+} FILE_FULL_EA_INFORMATION, *PFILE_FULL_EA_INFORMATION;
 /* Deterministic in the harness: a counter, so successive IDs differ */
 static inline NTSTATUS ExUuidCreate(UUID *Uuid)
 {
