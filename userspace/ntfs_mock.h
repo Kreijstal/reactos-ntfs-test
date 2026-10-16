@@ -276,6 +276,12 @@ static inline LONG RtlCompareUnicodeString(PCUNICODE_STRING S1, PCUNICODE_STRING
     return S1->Length - S2->Length;
 }
 
+/* ASCII folding, the same RtlUpcaseUnicodeString below does */
+static inline WCHAR RtlUpcaseUnicodeChar(WCHAR c)
+{
+    return (c >= 'a' && c <= 'z') ? c - 32 : c;
+}
+
 static inline NTSTATUS RtlUpcaseUnicodeString(PUNICODE_STRING Dst, PCUNICODE_STRING Src, BOOLEAN Alloc)
 {
     USHORT i;
