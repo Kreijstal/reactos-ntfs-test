@@ -97,6 +97,10 @@ typedef intptr_t  LONG_PTR;
 #define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035)
 #define STATUS_NOT_A_REPARSE_POINT   ((NTSTATUS)0xC0000275)
 #define STATUS_IO_REPARSE_DATA_INVALID ((NTSTATUS)0xC0000278)
+#define STATUS_IO_REPARSE_TAG_INVALID  ((NTSTATUS)0xC0000276)
+#define STATUS_IO_REPARSE_TAG_MISMATCH ((NTSTATUS)0xC0000277)
+#define STATUS_REPARSE_ATTRIBUTE_CONFLICT ((NTSTATUS)0xC00002B2)
+#define STATUS_REPARSE               ((NTSTATUS)0x00000104)
 #define STATUS_OBJECTID_NOT_FOUND    ((NTSTATUS)0xC00002F0)
 #define STATUS_INVALID_DEVICE_REQUEST ((NTSTATUS)0xC0000010)
 
@@ -850,6 +854,42 @@ typedef struct _REPARSE_DATA_BUFFER {
 #endif
 #ifndef MAXIMUM_REPARSE_DATA_BUFFER_SIZE
 #define MAXIMUM_REPARSE_DATA_BUFFER_SIZE  (16 * 1024)
+#endif
+
+#ifndef GUID_DEFINED
+#define GUID_DEFINED
+typedef struct _GUID {
+    ULONG Data1;
+    USHORT Data2;
+    USHORT Data3;
+    UCHAR Data4[8];
+} GUID, *LPGUID;
+#endif
+#ifndef IsEqualGUID
+#define IsEqualGUID(a, b) (memcmp((a), (b), sizeof(GUID)) == 0)
+#endif
+
+typedef struct _REPARSE_GUID_DATA_BUFFER {
+    ULONG ReparseTag;
+    USHORT ReparseDataLength;
+    USHORT Reserved;
+    GUID ReparseGuid;
+    struct {
+        UCHAR DataBuffer[1];
+    } GenericReparseBuffer;
+} REPARSE_GUID_DATA_BUFFER, *PREPARSE_GUID_DATA_BUFFER;
+#ifndef REPARSE_GUID_DATA_BUFFER_HEADER_SIZE
+#define REPARSE_GUID_DATA_BUFFER_HEADER_SIZE FIELD_OFFSET(REPARSE_GUID_DATA_BUFFER, GenericReparseBuffer)
+#endif
+#ifndef IO_REPARSE_TAG_RESERVED_ZERO
+#define IO_REPARSE_TAG_RESERVED_ZERO 0
+#define IO_REPARSE_TAG_RESERVED_ONE  1
+#endif
+#ifndef IO_REPARSE_TAG_MOUNT_POINT
+#define IO_REPARSE_TAG_MOUNT_POINT   0xA0000003L
+#endif
+#ifndef IsReparseTagMicrosoft
+#define IsReparseTagMicrosoft(x) ((x) & 0x80000000)
 #endif
 
 typedef struct _FILE_OBJECTID_BUFFER {
