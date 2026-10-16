@@ -102,6 +102,8 @@ typedef intptr_t  LONG_PTR;
 #define STATUS_REPARSE_ATTRIBUTE_CONFLICT ((NTSTATUS)0xC00002B2)
 #define STATUS_REPARSE               ((NTSTATUS)0x00000104)
 #define STATUS_OBJECTID_NOT_FOUND    ((NTSTATUS)0xC00002F0)
+#define STATUS_DUPLICATE_NAME        ((NTSTATUS)0xC00000BD)
+#define STATUS_VOLUME_NOT_UPGRADED   ((NTSTATUS)0xC000029C)
 #define STATUS_INVALID_DEVICE_REQUEST ((NTSTATUS)0xC0000010)
 
 #define NT_SUCCESS(Status)  (((NTSTATUS)(Status)) >= 0)
@@ -868,6 +870,16 @@ typedef struct _GUID {
 #ifndef IsEqualGUID
 #define IsEqualGUID(a, b) (memcmp((a), (b), sizeof(GUID)) == 0)
 #endif
+typedef GUID UUID;
+/* Deterministic in the harness: a counter, so successive IDs differ */
+static inline NTSTATUS ExUuidCreate(UUID *Uuid)
+{
+    static ULONG Counter;
+    memset(Uuid, 0, sizeof(*Uuid));
+    Uuid->Data1 = ++Counter;
+    Uuid->Data4[7] = 0x5A;
+    return STATUS_SUCCESS;
+}
 
 typedef struct _REPARSE_GUID_DATA_BUFFER {
     ULONG ReparseTag;
