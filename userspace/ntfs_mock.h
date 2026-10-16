@@ -871,6 +871,9 @@ typedef struct _GUID {
 #define IsEqualGUID(a, b) (memcmp((a), (b), sizeof(GUID)) == 0)
 #endif
 typedef GUID UUID;
+/* Opaque to the driver units the harness builds */
+typedef PVOID PSECURITY_DESCRIPTOR;
+typedef struct _ACCESS_STATE *PACCESS_STATE;
 /* Deterministic in the harness: a counter, so successive IDs differ */
 static inline NTSTATUS ExUuidCreate(UUID *Uuid)
 {
