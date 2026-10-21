@@ -63,9 +63,10 @@ int main(int argc, char **argv)
     }
 
     NtfsChkVolume(&g_io, &opt, &r);
-    printf("chk_image %s: exit=%d scanned=%lu inuse=%lu issues=%lu dirty=%d\n",
+    printf("chk_image %s: exit=%d scanned=%lu inuse=%lu issues=%lu dirty=%d leaked-clusters=%llu\n",
            argv[1], r.ExitStatus, (unsigned long)r.RecordsScanned,
-           (unsigned long)r.RecordsInUse, (unsigned long)r.IssueCount, r.WasDirty);
+           (unsigned long)r.RecordsInUse, (unsigned long)r.IssueCount, r.WasDirty,
+           (unsigned long long)r.ClustersReserved);
     for (i = 0; i < r.IssueCount && i < CHK_MAX_ISSUES; i++)
         printf("  - %s (rec/lcn=%llu p1=%llu)\n",
                NtfsChkCodeString(r.Issues[i].Code),

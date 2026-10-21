@@ -20,10 +20,6 @@
 #include "ntfs.h"
 
 /* Stubs for functions in driver files we don't compile */
-PFILE_RECORD_HEADER NtfsCreateEmptyFileRecord(PDEVICE_EXTENSION Vcb)
-{
-    return (PFILE_RECORD_HEADER)calloc(1, Vcb->NtfsInfo.BytesPerFileRecord);
-}
 
 /* Disk I/O stubs - not needed for this test */
 NTSTATUS NtfsReadDisk(PDEVICE_OBJECT DeviceObject,
@@ -62,22 +58,10 @@ NTSTATUS NtfsWriteDiskCached(PDEVICE_EXTENSION Vcb, LONGLONG Off, ULONG Len, con
     return STATUS_NOT_IMPLEMENTED;
 }
 
-NTSTATUS NtfsAllocateClusters(PDEVICE_EXTENSION DeviceExt, ULONG FirstDesiredCluster,
-                              ULONG DesiredClusters, PULONG FirstAssignedCluster,
-                              PULONG AssignedClusters)
-{
-    return STATUS_NOT_IMPLEMENTED;
-}
-
 ULONGLONG NtfsGetFileSize(PDEVICE_EXTENSION DeviceExt, PFILE_RECORD_HEADER FileRecord,
                           PCWSTR Stream, ULONG StreamLength, PULONGLONG AllocatedSize)
 {
     if (AllocatedSize) *AllocatedSize = 0;
-    return 0;
-}
-
-ULONGLONG NtfsGetFreeClusters(PDEVICE_EXTENSION DeviceExt)
-{
     return 0;
 }
 
@@ -276,6 +260,7 @@ int main(int argc, char *argv[])
 
     /* Set up the VCB */
     memset(&Vcb, 0, sizeof(Vcb));
+    NtfsTestInitVcbResources(&Vcb);
     Vcb.NtfsInfo.BytesPerSector = 512;
     Vcb.NtfsInfo.SectorsPerCluster = 8;
     Vcb.NtfsInfo.BytesPerCluster = 4096;

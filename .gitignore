@@ -18,3 +18,4 @@ userspace/test_*
 userspace/chk_image
 !userspace/chk_image.c
 userspace/out/
+userspace/win_corpus

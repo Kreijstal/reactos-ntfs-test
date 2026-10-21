@@ -23,48 +23,9 @@
 
 #include "ntfs.h"
 
-typedef struct _MKNTFS_PARAMS {
-    ULONGLONG total_sectors;
-    ULONG     sector_size;
-    ULONG     cluster_size;
-    ULONG     mft_record_size;
-    ULONG     index_record_size;
-    const WCHAR *label;
-    ULONGLONG serial_number;
-    ULONG     hidden_sectors;
-    int       quick_format;
-} MKNTFS_PARAMS;
-
-typedef struct _MKNTFS_IO {
-    void *context;
-    int (*write)(void *ctx, ULONGLONG offset, const void *buf, ULONG length);
-    int (*read)(void *ctx, ULONGLONG offset, void *buf, ULONG length);
-    int (*flush)(void *ctx);
-} MKNTFS_IO;
-
-int mkntfs_format(const MKNTFS_IO *io, const MKNTFS_PARAMS *params);
+#include "fakedisk.h"
 
 static int g_disk_fd = -1;
-
-static int img_write(void *ctx, ULONGLONG offset, const void *buf, ULONG length)
-{
-    (void)ctx;
-    ssize_t w = pwrite(g_disk_fd, buf, length, (off_t)offset);
-    return (w == (ssize_t)length) ? 0 : -1;
-}
-
-static int img_read(void *ctx, ULONGLONG offset, void *buf, ULONG length)
-{
-    (void)ctx;
-    ssize_t r = pread(g_disk_fd, buf, length, (off_t)offset);
-    return (r == (ssize_t)length) ? 0 : -1;
-}
-
-static int img_flush(void *ctx)
-{
-    (void)ctx;
-    return fsync(g_disk_fd);
-}
 
 static NTFS_GLOBAL_DATA _NtfsGlobalDataStorage;
 PNTFS_GLOBAL_DATA NtfsGlobalData = &_NtfsGlobalDataStorage;
@@ -100,89 +61,9 @@ NTSTATUS NtfsWriteDiskCached(PDEVICE_EXTENSION Vcb, LONGLONG Off, ULONG Len, con
 NTSTATUS NtfsReadSectors(PDEVICE_OBJECT DevObj, ULONG Sec, ULONG Cnt, ULONG SzSec, PUCHAR Buf, BOOLEAN Ov)
 { return NtfsReadDisk(DevObj, (LONGLONG)Sec * SzSec, Cnt * SzSec, SzSec, Buf, Ov); }
 
-PFILE_RECORD_HEADER NtfsCreateEmptyFileRecord(PDEVICE_EXTENSION DeviceExt)
-{
-    PFILE_RECORD_HEADER FileRecord;
-    PNTFS_ATTR_RECORD NextAttribute;
-
-    FileRecord = (PFILE_RECORD_HEADER)malloc(DeviceExt->NtfsInfo.BytesPerFileRecord);
-    if (!FileRecord) return NULL;
-
-    memset(FileRecord, 0, DeviceExt->NtfsInfo.BytesPerFileRecord);
-
-    FileRecord->Ntfs.Type = NRH_FILE_TYPE;
-    FileRecord->Ntfs.UsaOffset = FIELD_OFFSET(FILE_RECORD_HEADER, MFTRecordNumber) + sizeof(ULONG);
-    FileRecord->BytesAllocated = DeviceExt->NtfsInfo.BytesPerFileRecord;
-    FileRecord->Ntfs.UsaCount = (FileRecord->BytesAllocated / DeviceExt->NtfsInfo.BytesPerSector) + 1;
-    FileRecord->SequenceNumber = 1;
-    FileRecord->AttributeOffset = FileRecord->Ntfs.UsaOffset + (2 * FileRecord->Ntfs.UsaCount);
-    FileRecord->AttributeOffset = ALIGN_UP_BY(FileRecord->AttributeOffset, ATTR_RECORD_ALIGNMENT);
-    FileRecord->Flags = FRH_IN_USE;
-    FileRecord->BytesInUse = FileRecord->AttributeOffset + sizeof(ULONG) * 2;
-
-    NextAttribute = (PNTFS_ATTR_RECORD)((ULONG_PTR)FileRecord + FileRecord->AttributeOffset);
-    NextAttribute->Type = AttributeEnd;
-    NextAttribute->Length = FILE_RECORD_END;
-
-    return FileRecord;
-}
-
-#ifndef STATUS_DISK_FULL
-#define STATUS_DISK_FULL ((NTSTATUS)0xC000007FL)
-#endif
-
-NTSTATUS NtfsAllocateClusters(PDEVICE_EXTENSION DeviceExt, ULONG FirstDesiredCluster,
-                              ULONG DesiredClusters, PULONG FirstAssignedCluster,
-                              PULONG AssignedClusters)
-{
-    PFILE_RECORD_HEADER BitmapRecord;
-    PNTFS_ATTR_CONTEXT DataContext;
-    NTSTATUS Status;
-    ULONG BitmapDataSize, AssignedRun, LengthWritten;
-    PUCHAR BitmapData;
-    RTL_BITMAP Bitmap;
-
-    BitmapRecord = ExAllocateFromNPagedLookasideList(&DeviceExt->FileRecLookasideList);
-    if (!BitmapRecord) return STATUS_INSUFFICIENT_RESOURCES;
-
-    Status = ReadFileRecord(DeviceExt, NTFS_FILE_BITMAP, BitmapRecord);
-    if (!NT_SUCCESS(Status)) { ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, BitmapRecord); return Status; }
-
-    Status = FindAttribute(DeviceExt, BitmapRecord, AttributeData, L"", 0, &DataContext, NULL);
-    if (!NT_SUCCESS(Status)) { ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, BitmapRecord); return Status; }
-
-    BitmapDataSize = (ULONG)AttributeDataLength(DataContext->pRecord);
-    BitmapData = (PUCHAR)calloc(1, BitmapDataSize + 4);
-    ReadAttribute(DeviceExt, DataContext, 0, (PCHAR)BitmapData, BitmapDataSize);
-
-    RtlInitializeBitMap(&Bitmap, (PULONG)BitmapData, DeviceExt->NtfsInfo.ClusterCount);
-    AssignedRun = RtlFindClearBitsAndSet(&Bitmap, DesiredClusters, FirstDesiredCluster);
-    if (AssignedRun == 0xFFFFFFFF) {
-        AssignedRun = RtlFindClearBitsAndSet(&Bitmap, 1, 0);
-        if (AssignedRun == 0xFFFFFFFF) {
-            free(BitmapData); ReleaseAttributeContext(DataContext);
-            ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, BitmapRecord);
-            return STATUS_DISK_FULL;
-        }
-        *FirstAssignedCluster = AssignedRun;
-        *AssignedClusters = 1;
-    } else {
-        *FirstAssignedCluster = AssignedRun;
-        *AssignedClusters = DesiredClusters;
-    }
-
-    Status = WriteAttribute(DeviceExt, DataContext, 0, BitmapData, BitmapDataSize, &LengthWritten, BitmapRecord);
-    free(BitmapData);
-    ReleaseAttributeContext(DataContext);
-    ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, BitmapRecord);
-    return Status;
-}
-
 ULONGLONG NtfsGetFileSize(PDEVICE_EXTENSION DeviceExt, PFILE_RECORD_HEADER FileRecord,
                           PCWSTR Stream, ULONG StreamLength, PULONGLONG AllocatedSize)
 { if (AllocatedSize) *AllocatedSize = 0; return 0; }
-
-ULONGLONG NtfsGetFreeClusters(PDEVICE_EXTENSION DeviceExt) { return 10000; }
 
 static NTSTATUS InitVcb(PDEVICE_EXTENSION Vcb)
 {
@@ -499,29 +380,28 @@ static int do_format(const char *imgpath, int size_mb)
         return -1;
     }
 
-    MKNTFS_IO io = {
-        .context = NULL,
-        .write = img_write,
-        .read = img_read,
-        .flush = img_flush,
-    };
-
-    MKNTFS_PARAMS params = {
-        .total_sectors = (ULONGLONG)(img_size / 512),
-        .sector_size = 512,
-        .cluster_size = 4096,
-        .mft_record_size = 1024,
-        .index_record_size = 4096,
-        .label = NULL,
-        .serial_number = 0,
-        .hidden_sectors = 0,
-        .quick_format = 1,
-    };
-
     printf("=== Phase 1: Formatting %s (%d MB) ===\n", imgpath, size_mb);
-    int ret = mkntfs_format(&io, &params);
+    /* ntfslib's real formatter, on a fake partition device over the image:
+     * 512-byte sectors, 4 KiB clusters, its fixed 1 KiB file records and
+     * 4 KiB index records. */
+    static const uint16_t DevName[] = { '\\','D','e','v','i','c','e','\\','G','a','t','e', 0 };
+    FAKEDISK_FILE File = { g_disk_fd, 0 };
+    FAKEDISK Disk = {
+        .Name = DevName, .Length = (uint64_t)img_size, .SectorSize = 512,
+        .PartitionOffset = 0, .Context = &File,
+        .Write = FakeDiskFileWrite, .Flush = FakeDiskFileFlush,
+    };
+    FAKEDISK_STRING Root;
+    int ret = -1;
+    if (FakeDiskInsert(&Disk) == 0) {
+        FakeDiskInitString(&Root, DevName);
+        ret = NtfsFormat(&Root, NULL, TRUE, FALSE, FAKEDISK_FIXED_MEDIA, NULL, 4096) &&
+              !Disk.IoError && !Disk.Open && !Disk.Locked ? 0 : -1;
+        FakeDiskRemove(&Disk);
+    }
     if (ret < 0) {
-        fprintf(stderr, "mkntfs_format failed: %d\n", ret);
+        fprintf(stderr, "NtfsFormat failed (io error %d, left open %d, left locked %d)\n",
+                Disk.IoError, Disk.Open, Disk.Locked);
         close(g_disk_fd); g_disk_fd = -1;
         return -1;
     }
@@ -792,6 +672,7 @@ int main(int argc, char *argv[])
 
     DEVICE_EXTENSION Vcb;
     memset(&Vcb, 0, sizeof(Vcb));
+    NtfsTestInitVcbResources(&Vcb);
     memset(&_NtfsGlobalDataStorage, 0, sizeof(_NtfsGlobalDataStorage));
     ExInitializeNPagedLookasideList(&Vcb.FileRecLookasideList, NULL, NULL, 0, 1024, 0, 0);
     ExInitializeNPagedLookasideList(&NtfsGlobalData->AttrCtxtLookasideList, NULL, NULL, 0,
@@ -811,6 +692,14 @@ int main(int argc, char *argv[])
     Status = SetupMft(&Vcb);
     if (!NT_SUCCESS(Status)) {
         fprintf(stderr, "SetupMft failed: 0x%x\n", (unsigned)Status);
+        close(g_disk_fd);
+        return 1;
+    }
+    /* The driver's cluster allocator works on the volume bitmap that the
+     * mount (NtfsMountVolume) loads into memory */
+    Status = NtfsLoadVolumeBitmap(&Vcb);
+    if (!NT_SUCCESS(Status)) {
+        fprintf(stderr, "NtfsLoadVolumeBitmap failed: 0x%x\n", (unsigned)Status);
         close(g_disk_fd);
         return 1;
     }

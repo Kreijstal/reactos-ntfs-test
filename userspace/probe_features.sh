@@ -28,7 +28,6 @@ P() { n=$1; shift; probe "$n" "$1" $CFLAGS_ALL; }
 CFLAGS_ALL="$*"
 
 P NTFS_HAS_IO_RUNS              'NTFS_IO_RUN_LIST l; NtfsInitIoRunList(&l)'
-P NTFS_HAS_VOLUME_BITMAP_CACHE  '(void)((PDEVICE_EXTENSION)p)->BitmapContext; (void)NtfsWriteVolumeBitmap'
 P NTFS_SIG_FINDMFTRECORD_8      '(void)NtfsFindMftRecord(p, u, p, p, b, b, p, p)'
 P NTFS_SIG_FINDFILEAT_8         '(void)NtfsFindFileAt(p, p, p, p, p, u, b, p)'
 P NTFS_SIG_ADDSTDINFO_3         '(void)AddStandardInformation(p, p, 0)'

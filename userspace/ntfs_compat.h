@@ -163,4 +163,24 @@ _NcGetBestFileNameV(PDEVICE_EXTENSION Vcb, PFILE_RECORD_HEADER FileRecord, ...)
 #define _NcIsDirEmpty4(a, b, cs, e) ((void)(cs), (NtfsIsDirectoryEmpty)(a, b, e))
 #endif
 
+
+/*
+ * What NtfsMountVolume initializes in a VCB before it is used.  A test that
+ * builds a DEVICE_EXTENSION by hand instead of mounting calls this right
+ * after zeroing it (the kernel mock's ERESOURCEs check initialization).
+ */
+static inline VOID
+NtfsTestInitVcbResources(PDEVICE_EXTENSION Vcb)
+{
+    ExInitializeResourceLite(&Vcb->MftAllocationResource);
+    ExInitializeResourceLite(&Vcb->MftContextResource);
+    ExInitializeResourceLite(&Vcb->IoResource);
+    ExInitializeResourceLite(&Vcb->PagingResource);
+    ExInitializeResourceLite(&Vcb->DirResource);
+    ExInitializeResourceLite(&Vcb->IndexResource);
+    ExInitializeResourceLite(&Vcb->BitmapResource);
+    ExInitializeResourceLite(&Vcb->QuotaResource);
+    ExInitializeResourceLite(&Vcb->UsnResource);
+}
+
 #endif /* NTFS_COMPAT_H */

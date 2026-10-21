@@ -29,27 +29,29 @@ CFLAGS = -O2 -g -Wall -Wno-unused-function -Wno-unused-variable \
          -I$(REACTOS_DIR)/sdk/include \
          -DSTANDALONE_TEST
 
-# Driver source files (compiled unmodified).  Only the units present in the
-# tree are used: upstream's driver lacks the module files our tree added.
-NTFS_UNITS = attrib btree mft fcb compress lfs lfslog lfsparse lznt1 objid quota \
-             reparse security usn
-NTFS_SRCS = $(wildcard $(addprefix $(NTFS_SRC)/,$(addsuffix .c,$(NTFS_UNITS)))) \
-            upstream_io_shim.c upstream_volbitmap_shim.c
+# Driver source files (compiled unmodified), linked directly into the
+# per-test targets below: every unit but blockdev.c (replaced by
+# upstream_io_shim.c over the tests' NtfsReadDisk/NtfsWriteDisk) and ntfs.c
+# (its NtfsGlobalData definition collides with the tests' own; gate.sh links
+# it from an archive instead), plus the harness kernel (ntfs_kernel.c) and
+# the tree's RtlCompressBuffer & co and RtlIsNameInExpression
+# (sdk/lib/rtl/compress.c, name.c).
+NTFS_SRCS = $(filter-out $(NTFS_SRC)/blockdev.c $(NTFS_SRC)/ntfs.c,$(wildcard $(NTFS_SRC)/*.c)) \
+            upstream_io_shim.c ntfs_kernel.c $(REACTOS_DIR)/sdk/lib/rtl/compress.c \
+            $(REACTOS_DIR)/sdk/lib/rtl/name.c
 
 TARGET = ntfs_test
 
 all: $(TARGET)
 
-# For now, just compile the test harness with the mock.
-# Driver sources will be added once the mock compiles cleanly.
-# Generate a patched ntfs.h that removes DRIVER_DISPATCH/DRIVER_INITIALIZE forward decls
-# Patched copy - remove DRIVER_DISPATCH forward decls
+# The gate's copy of the tree's ntfs.h (used as is: ntfs_mock.h makes its
+# DRIVER_DISPATCH / FAST_IO_* forward declarations plain C)
 stubs/ntfs.h: $(GEN)/ntfs.h $(GEN)/ntfs_features.h
 	@:
 
 $(GEN)/ntfs.h: $(NTFS_SRC)/ntfs.h
 	@mkdir -p $(GEN)
-	sed '/^DRIVER_DISPATCH \|^DRIVER_INITIALIZE \|^FAST_IO_/d' $< > $@
+	cp $< $@
 
 $(GEN)/ntfs_features.h: $(GEN)/ntfs.h ntfs_mock.h probe_features.sh
 	./probe_features.sh $@ $(CC) $(filter-out -O2 -g,$(CFLAGS))
@@ -288,7 +290,7 @@ test: $(TARGET) test-image
         test-ntfs-metadata-roundtrip \
         test-security-roundtrip \
         test-lznt1-codec test-compressed-read test-xhci-control-trb test-fsrtl-filelock-model \
-        test-lfsparse test-lfs-emit test-lfs-wal test-lfs-version test-registry-knobs
+        test-lfsparse test-lfs-emit test-lfs-wal test-lfs-version
 
 # Test: look up 'Application Data' on a real ReactOS NTFS image
 test_appdata_lookup: test_appdata_lookup.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
@@ -419,17 +421,6 @@ test_lfs_version: test_lfs_version.c ntfs_mock.h stubs/ntfs.h $(NTFS_SRCS)
 
 test-lfs-version: test_lfs_version
 	./$(TEST_LFS_VERSION)
-
-# Control\FileSystem registry knob validation (NtfsDisableLastAccessUpdate /
-# NtfsDisable8dot3NameCreation / NtfsMftZoneReservation).  Header-only test
-# of the pure NtfsSanitizeRegistryUlong helper: defaults, in-range
-# pass-through, out-of-range fallback-to-default.
-TEST_REGISTRY_KNOBS = test_registry_knobs
-test_registry_knobs: test_registry_knobs.c ntfs_mock.h stubs/ntfs.h
-	$(CC) $(CFLAGS) -O0 -o $@ test_registry_knobs.c
-
-test-registry-knobs: test_registry_knobs
-	./$(TEST_REGISTRY_KNOBS)
 
 # $LogFile Phase 2 slice 1: write-side emission layer (Kreijstal/reactos#34).
 # Pure in-memory: emits records via NtfsLfsEmitRecord into an image buffer

@@ -14,7 +14,13 @@
  *
  * This file is linked from a static archive, so it is only pulled in for
  * drivers whose core references the IO-run API; on a driver without it the
- * whole file compiles to nothing (NTFS_HAS_IO_RUNS is probed per tree).
+ * IO-run part compiles to nothing (NTFS_HAS_IO_RUNS is probed per tree).
+ *
+ * blockdev.c's two other device requests, NtfsDeviceIoControl and
+ * NtfsFlushDevice, send IRPs down the storage stack too.  A test whose
+ * image device answers them (ntfs_fixture.c) defines them; for the others
+ * these weak definitions abort like the unimplemented routines in
+ * ntfs_kernel.c.
  */
 #include "ntfs_features.h"
 
@@ -165,3 +171,23 @@ NtfsPerformIrpIoRuns(IN PDEVICE_OBJECT DeviceObject, IN UCHAR MajorFunction,
 }
 
 #endif /* NTFS_HAS_IO_RUNS */
+
+#define IO_SHIM_UNIMPLEMENTED() \
+    do { fprintf(stderr, "upstream_io_shim: unimplemented %s called\n", __func__); abort(); } while (0)
+
+__attribute__((weak))
+NTSTATUS
+NtfsDeviceIoControl(IN PDEVICE_OBJECT DeviceObject, IN ULONG ControlCode,
+                    IN PVOID InputBuffer, IN ULONG InputBufferSize,
+                    IN OUT PVOID OutputBuffer, IN OUT PULONG OutputBufferSize,
+                    IN BOOLEAN Override)
+{
+    IO_SHIM_UNIMPLEMENTED();
+}
+
+__attribute__((weak))
+NTSTATUS
+NtfsFlushDevice(IN PDEVICE_OBJECT DeviceObject)
+{
+    IO_SHIM_UNIMPLEMENTED();
+}

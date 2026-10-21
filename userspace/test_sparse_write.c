@@ -64,90 +64,9 @@ NTSTATUS NtfsWriteDiskCached(PDEVICE_EXTENSION Vcb, LONGLONG Off, ULONG Len, con
 NTSTATUS NtfsReadSectors(PDEVICE_OBJECT DevObj, ULONG Sec, ULONG Cnt, ULONG SzSec, PUCHAR Buf, BOOLEAN Ov)
 { return NtfsReadDisk(DevObj, (LONGLONG)Sec * SzSec, Cnt * SzSec, SzSec, Buf, Ov); }
 
-PFILE_RECORD_HEADER NtfsCreateEmptyFileRecord(PDEVICE_EXTENSION Vcb)
-{
-    PFILE_RECORD_HEADER FileRecord;
-    PNTFS_ATTR_RECORD NextAttribute;
-
-    FileRecord = (PFILE_RECORD_HEADER)calloc(1, Vcb->NtfsInfo.BytesPerFileRecord);
-    if (!FileRecord) return NULL;
-
-    FileRecord->Ntfs.Type = NRH_FILE_TYPE;
-    FileRecord->Ntfs.UsaOffset = FIELD_OFFSET(FILE_RECORD_HEADER, MFTRecordNumber) + sizeof(ULONG);
-    FileRecord->BytesAllocated = Vcb->NtfsInfo.BytesPerFileRecord;
-    FileRecord->Ntfs.UsaCount = (FileRecord->BytesAllocated / Vcb->NtfsInfo.BytesPerSector) + 1;
-    FileRecord->SequenceNumber = 1;
-    FileRecord->AttributeOffset = FileRecord->Ntfs.UsaOffset + (2 * FileRecord->Ntfs.UsaCount);
-    FileRecord->AttributeOffset = ALIGN_UP_BY(FileRecord->AttributeOffset, ATTR_RECORD_ALIGNMENT);
-    FileRecord->Flags = FRH_IN_USE;
-    FileRecord->BytesInUse = FileRecord->AttributeOffset + sizeof(ULONG) * 2;
-
-    NextAttribute = (PNTFS_ATTR_RECORD)((ULONG_PTR)FileRecord + FileRecord->AttributeOffset);
-    NextAttribute->Type = AttributeEnd;
-    NextAttribute->Length = FILE_RECORD_END;
-
-    return FileRecord;
-}
-
-/* Cluster allocator (same as test_btree_split.c). */
-NTSTATUS NtfsAllocateClusters(PDEVICE_EXTENSION DeviceExt, ULONG FirstDesiredCluster,
-                              ULONG DesiredClusters, PULONG FirstAssignedCluster,
-                              PULONG AssignedClusters)
-{
-    PFILE_RECORD_HEADER BitmapRecord;
-    PNTFS_ATTR_CONTEXT DataContext;
-    NTSTATUS Status;
-    ULONG BitmapDataSize, AssignedRun, LengthWritten;
-    PUCHAR BitmapData;
-    RTL_BITMAP Bitmap;
-
-    BitmapRecord = ExAllocateFromNPagedLookasideList(&DeviceExt->FileRecLookasideList);
-    if (!BitmapRecord) return STATUS_INSUFFICIENT_RESOURCES;
-
-    Status = ReadFileRecord(DeviceExt, NTFS_FILE_BITMAP, BitmapRecord);
-    if (!NT_SUCCESS(Status)) {
-        ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, BitmapRecord);
-        return Status;
-    }
-
-    Status = FindAttribute(DeviceExt, BitmapRecord, AttributeData, L"", 0, &DataContext, NULL);
-    if (!NT_SUCCESS(Status)) {
-        ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, BitmapRecord);
-        return Status;
-    }
-
-    BitmapDataSize = (ULONG)AttributeDataLength(DataContext->pRecord);
-    BitmapData = (PUCHAR)calloc(1, BitmapDataSize + 4);
-    ReadAttribute(DeviceExt, DataContext, 0, (PCHAR)BitmapData, BitmapDataSize);
-
-    RtlInitializeBitMap(&Bitmap, (PULONG)BitmapData, DeviceExt->NtfsInfo.ClusterCount);
-    AssignedRun = RtlFindClearBitsAndSet(&Bitmap, DesiredClusters, FirstDesiredCluster);
-    if (AssignedRun == 0xFFFFFFFF) {
-        AssignedRun = RtlFindClearBitsAndSet(&Bitmap, 1, 0);
-        if (AssignedRun == 0xFFFFFFFF) {
-            free(BitmapData); ReleaseAttributeContext(DataContext);
-            ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, BitmapRecord);
-            return STATUS_DISK_FULL;
-        }
-        *FirstAssignedCluster = AssignedRun;
-        *AssignedClusters = 1;
-    } else {
-        *FirstAssignedCluster = AssignedRun;
-        *AssignedClusters = DesiredClusters;
-    }
-
-    Status = WriteAttribute(DeviceExt, DataContext, 0, BitmapData, BitmapDataSize, &LengthWritten, BitmapRecord);
-    free(BitmapData);
-    ReleaseAttributeContext(DataContext);
-    ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, BitmapRecord);
-    return Status;
-}
-
 ULONGLONG NtfsGetFileSize(PDEVICE_EXTENSION DeviceExt, PFILE_RECORD_HEADER FileRecord,
                           PCWSTR Stream, ULONG StreamLength, PULONGLONG AllocatedSize)
 { if (AllocatedSize) *AllocatedSize = 0; return 0; }
-
-ULONGLONG NtfsGetFreeClusters(PDEVICE_EXTENSION DeviceExt) { return 10000; }
 
 /* ---- Init (same as test_btree_split.c) ---- */
 
@@ -311,6 +230,7 @@ int main(int argc, char *argv[])
     if (g_disk_fd < 0) { perror("open"); return 1; }
 
     memset(&Vcb, 0, sizeof(Vcb));
+    NtfsTestInitVcbResources(&Vcb);
     memset(&_NtfsGlobalDataStorage, 0, sizeof(_NtfsGlobalDataStorage));
     ExInitializeNPagedLookasideList(&Vcb.FileRecLookasideList, NULL, NULL, 0, 1024, 0, 0);
     ExInitializeNPagedLookasideList(&NtfsGlobalData->AttrCtxtLookasideList, NULL, NULL, 0,
@@ -320,6 +240,10 @@ int main(int argc, char *argv[])
     if (!NT_SUCCESS(Status)) { fprintf(stderr, "InitVcb failed: 0x%x\n", (unsigned)Status); return 1; }
     Status = SetupMft(&Vcb);
     if (!NT_SUCCESS(Status)) { fprintf(stderr, "SetupMft failed: 0x%x\n", (unsigned)Status); return 1; }
+    /* The driver's cluster allocator works on the volume bitmap that the
+     * mount (NtfsMountVolume) loads into memory */
+    Status = NtfsLoadVolumeBitmap(&Vcb);
+    if (!NT_SUCCESS(Status)) { fprintf(stderr, "NtfsLoadVolumeBitmap failed: 0x%x\n", (unsigned)Status); return 1; }
 
     /* Allocate one real cluster for the tail of our sparse file. */
     {

@@ -1,821 +1,385 @@
 /*
- * Userspace test for NON-RESIDENT $ATTRIBUTE_LIST support (Phase A.2).
+ * NON-RESIDENT $ATTRIBUTE_LIST: conversion, growth, shrink and release.
  *
- * Drives the driver's real hardlink-spill entry point (NtfsAddHardLinkSpill,
- * exactly as AddNewFn in mft.c uses it) far past the resident-list cap so the
- * $ATTRIBUTE_LIST is converted to non-resident, then exercises:
+ * On a volume formatted by ntfslib's NtfsFormat with 512-byte clusters and
+ * 1 KiB records (the list outgrows a record fast), one file is given 40 names
+ * through the driver's FileLinkInformation path.  Then:
  *
- *   1. Conversion trigger: 40 hard links on a 1KB-record / 512B-cluster
- *      volume overflow the resident list; the list must come back from disk
- *      as a proper non-resident attribute (LowestVCN 0, mapping pairs,
- *      AllocatedSize/DataSize/InitializedSize consistent).
- *   2. Entry adds against the non-resident list, including allocation growth
- *      across multiple clusters (512-byte clusters force growth quickly).
- *   3. Round-trip: every one of the 40 link names must be found exactly once
- *      across the base record's resident $FILE_NAMEs and the child records
- *      referenced by the list; child backrefs must point at the base.
- *   4. Cluster accounting: the list's clusters are marked in $Bitmap.
- *   5. Entry removal (the NtfsUnlinkSpilledName list-half, via
- *      NtfsNonResidentListWriteValue): middle removal shrinks DataSize and
- *      trims now-unused tail clusters; removing the last entry drops the
- *      whole $ATTRIBUTE_LIST attribute and frees every cluster.
- *   6. NtfsFreeAttributeListClusters (the NtfsDeleteFileRecord full-delete
- *      path): frees all list clusters in one call.
- *
- * The read side is the driver's own (ReadFileRecord / attribute walks), so
- * this proves the write side produces exactly what the reader consumes.
+ *   1. Conversion: the $ATTRIBUTE_LIST comes back from disk non-resident
+ *      with a consistent header (LowestVCN 0, mapping pairs at 0x40,
+ *      unnamed, uncompressed, InitializedSize == DataSize <= AllocatedSize ==
+ *      (HighestVCN+1) clusters), spanning more than one cluster.
+ *   2. Cluster accounting: every cluster of the list is in use in $Bitmap.
+ *   3. Round trip: the list is sorted by type, complete (every attribute of
+ *      the base record and of the extension records it names has an entry,
+ *      and every entry an attribute), extension records point back at the
+ *      base, and each of the 40 names is found exactly once.
+ *   4. Removal: unlinking names one by one (open with DELETE, disposition,
+ *      close) shrinks the list's DataSize by exactly the entries that left,
+ *      keeps the allocation at the clusters the data needs, and returns the
+ *      freed clusters to $Bitmap.
+ *   5. Full delete: deleting every name frees the record and every cluster
+ *      the list ever had.
+ *   ntfslib's checker must find the volume consistent after each phase.
  */
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/stat.h>
+#include "hl_common.h"
 
-#include "ntfs.h"
+#define LINK_COUNT 40
 
-/* ---- Stubs (mirroring test_attribute_list_migrate.c) ---- */
-
-static int g_disk_fd = -1;
-
-static NTFS_GLOBAL_DATA _NtfsGlobalDataStorage;
-PNTFS_GLOBAL_DATA NtfsGlobalData = &_NtfsGlobalDataStorage;
-
-NTSTATUS NtfsReadDisk(PDEVICE_OBJECT DeviceObject, LONGLONG StartingOffset,
-                      ULONG Length, ULONG SectorSize, PUCHAR Buffer, BOOLEAN Override)
-{
-    (void)DeviceObject; (void)SectorSize; (void)Override;
-    if (g_disk_fd < 0) return STATUS_UNSUCCESSFUL;
-    ssize_t r = pread(g_disk_fd, Buffer, Length, StartingOffset);
-    if (r < 0) return STATUS_UNSUCCESSFUL;
-    if ((ULONG)r < Length) return STATUS_END_OF_FILE;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS NtfsWriteDisk(PDEVICE_OBJECT DeviceObject, LONGLONG StartingOffset,
-                       ULONG Length, ULONG SectorSize, const PUCHAR Buffer)
-{
-    (void)DeviceObject; (void)SectorSize;
-    if (g_disk_fd < 0) return STATUS_MEDIA_WRITE_PROTECTED;
-    ssize_t w = pwrite(g_disk_fd, Buffer, Length, StartingOffset);
-    if (w < 0) return STATUS_UNSUCCESSFUL;
-    if ((ULONG)w < Length) return STATUS_UNSUCCESSFUL;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS NtfsReadDiskCached(PDEVICE_EXTENSION Vcb, LONGLONG Off, ULONG Len, PUCHAR Buf)
-{ (void)Vcb; return NtfsReadDisk(NULL, Off, Len, 512, Buf, FALSE); }
-
-NTSTATUS NtfsWriteDiskCached(PDEVICE_EXTENSION Vcb, LONGLONG Off, ULONG Len, const PUCHAR Buf)
-{ (void)Vcb; return NtfsWriteDisk(NULL, Off, Len, 512, Buf); }
-
-NTSTATUS NtfsReadSectors(PDEVICE_OBJECT DevObj, ULONG Sec, ULONG Cnt, ULONG SzSec, PUCHAR Buf, BOOLEAN Ov)
-{ return NtfsReadDisk(DevObj, (LONGLONG)Sec * SzSec, Cnt * SzSec, SzSec, Buf, Ov); }
-
-PFILE_RECORD_HEADER NtfsCreateEmptyFileRecord(PDEVICE_EXTENSION Vcb)
-{
-    PFILE_RECORD_HEADER FileRecord;
-    PNTFS_ATTR_RECORD NextAttribute;
-
-    FileRecord = (PFILE_RECORD_HEADER)calloc(1, Vcb->NtfsInfo.BytesPerFileRecord);
-    if (!FileRecord) return NULL;
-
-    FileRecord->Ntfs.Type = NRH_FILE_TYPE;
-    FileRecord->Ntfs.UsaOffset = FIELD_OFFSET(FILE_RECORD_HEADER, MFTRecordNumber) + sizeof(ULONG);
-    FileRecord->BytesAllocated = Vcb->NtfsInfo.BytesPerFileRecord;
-    FileRecord->Ntfs.UsaCount = (FileRecord->BytesAllocated / Vcb->NtfsInfo.BytesPerSector) + 1;
-    FileRecord->SequenceNumber = 1;
-    FileRecord->AttributeOffset = FileRecord->Ntfs.UsaOffset + (2 * FileRecord->Ntfs.UsaCount);
-    FileRecord->AttributeOffset = ALIGN_UP_BY(FileRecord->AttributeOffset, ATTR_RECORD_ALIGNMENT);
-    FileRecord->Flags = FRH_IN_USE;
-    FileRecord->BytesInUse = FileRecord->AttributeOffset + sizeof(ULONG) * 2;
-
-    NextAttribute = (PNTFS_ATTR_RECORD)((ULONG_PTR)FileRecord + FileRecord->AttributeOffset);
-    NextAttribute->Type = AttributeEnd;
-    NextAttribute->Length = FILE_RECORD_END;
-
-    return FileRecord;
-}
-
-/* Cluster allocator (same shape as test_attribute_list_migrate.c). */
-NTSTATUS NtfsAllocateClusters(PDEVICE_EXTENSION DeviceExt, ULONG FirstDesiredCluster,
-                              ULONG DesiredClusters, PULONG FirstAssignedCluster,
-                              PULONG AssignedClusters)
-{
-    PFILE_RECORD_HEADER BitmapRecord;
-    PNTFS_ATTR_CONTEXT DataContext;
-    NTSTATUS Status;
-    ULONG BitmapDataSize, AssignedRun, LengthWritten;
-    PUCHAR BitmapData;
-    RTL_BITMAP Bitmap;
-
-    BitmapRecord = ExAllocateFromNPagedLookasideList(&DeviceExt->FileRecLookasideList);
-    if (!BitmapRecord) return STATUS_INSUFFICIENT_RESOURCES;
-
-    Status = ReadFileRecord(DeviceExt, NTFS_FILE_BITMAP, BitmapRecord);
-    if (!NT_SUCCESS(Status)) {
-        ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, BitmapRecord);
-        return Status;
-    }
-
-    Status = FindAttribute(DeviceExt, BitmapRecord, AttributeData, L"", 0, &DataContext, NULL);
-    if (!NT_SUCCESS(Status)) {
-        ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, BitmapRecord);
-        return Status;
-    }
-
-    BitmapDataSize = (ULONG)AttributeDataLength(DataContext->pRecord);
-    BitmapData = (PUCHAR)calloc(1, BitmapDataSize + 4);
-    ReadAttribute(DeviceExt, DataContext, 0, (PCHAR)BitmapData, BitmapDataSize);
-
-    RtlInitializeBitMap(&Bitmap, (PULONG)BitmapData, DeviceExt->NtfsInfo.ClusterCount);
-    AssignedRun = RtlFindClearBitsAndSet(&Bitmap, DesiredClusters, FirstDesiredCluster);
-    if (AssignedRun == 0xFFFFFFFF) {
-        free(BitmapData); ReleaseAttributeContext(DataContext);
-        ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, BitmapRecord);
-        return STATUS_DISK_FULL;
-    }
-    *FirstAssignedCluster = AssignedRun;
-    *AssignedClusters = DesiredClusters;
-
-    Status = WriteAttribute(DeviceExt, DataContext, 0, BitmapData, BitmapDataSize, &LengthWritten, BitmapRecord);
-    free(BitmapData);
-    ReleaseAttributeContext(DataContext);
-    ExFreeToNPagedLookasideList(&DeviceExt->FileRecLookasideList, BitmapRecord);
-    return Status;
-}
-
-ULONGLONG NtfsGetFileSize(PDEVICE_EXTENSION DeviceExt, PFILE_RECORD_HEADER FileRecord,
-                          PCWSTR Stream, ULONG StreamLength, PULONGLONG AllocatedSize)
-{ if (AllocatedSize) *AllocatedSize = 0; return 0; }
-
-ULONGLONG NtfsGetFreeClusters(PDEVICE_EXTENSION DeviceExt) { return 10000; }
-
-/* ---- Init ---- */
-
-static NTSTATUS InitVcb(PDEVICE_EXTENSION Vcb)
-{
-    BOOT_SECTOR bs;
-    NTSTATUS Status = NtfsReadDisk(NULL, 0, sizeof(bs), 512, (PUCHAR)&bs, FALSE);
-    if (!NT_SUCCESS(Status)) return Status;
-    if (memcmp(bs.OEMID, "NTFS    ", 8) != 0) return STATUS_UNSUCCESSFUL;
-
-    Vcb->NtfsInfo.BytesPerSector = bs.BPB.BytesPerSector;
-    Vcb->NtfsInfo.SectorsPerCluster = bs.BPB.SectorsPerCluster;
-    Vcb->NtfsInfo.BytesPerCluster = Vcb->NtfsInfo.BytesPerSector * Vcb->NtfsInfo.SectorsPerCluster;
-    Vcb->NtfsInfo.SectorCount = bs.EBPB.SectorCount;
-    Vcb->NtfsInfo.ClusterCount = Vcb->NtfsInfo.SectorCount / Vcb->NtfsInfo.SectorsPerCluster;
-    Vcb->NtfsInfo.MftStart.QuadPart = bs.EBPB.MftLocation * Vcb->NtfsInfo.BytesPerCluster;
-    Vcb->NtfsInfo.MftMirrStart.QuadPart = bs.EBPB.MftMirrLocation * Vcb->NtfsInfo.BytesPerCluster;
-    if (bs.EBPB.ClustersPerMftRecord > 0)
-        Vcb->NtfsInfo.BytesPerFileRecord = bs.EBPB.ClustersPerMftRecord * Vcb->NtfsInfo.BytesPerCluster;
-    else
-        Vcb->NtfsInfo.BytesPerFileRecord = 1 << (-bs.EBPB.ClustersPerMftRecord);
-    if (bs.EBPB.ClustersPerIndexRecord > 0)
-        Vcb->NtfsInfo.BytesPerIndexRecord = bs.EBPB.ClustersPerIndexRecord * Vcb->NtfsInfo.BytesPerCluster;
-    else
-        Vcb->NtfsInfo.BytesPerIndexRecord = 1 << (-bs.EBPB.ClustersPerIndexRecord);
-
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS SetupMft(PDEVICE_EXTENSION Vcb)
-{
-    PFILE_RECORD_HEADER Mft0 = (PFILE_RECORD_HEADER)malloc(Vcb->NtfsInfo.BytesPerFileRecord);
-    NTSTATUS Status = NtfsReadDisk(NULL, Vcb->NtfsInfo.MftStart.QuadPart,
-                                   Vcb->NtfsInfo.BytesPerFileRecord, 512, (PUCHAR)Mft0, FALSE);
-    if (!NT_SUCCESS(Status)) { free(Mft0); return Status; }
-    Status = FixupUpdateSequenceArray(Vcb, &Mft0->Ntfs);
-    if (!NT_SUCCESS(Status)) { free(Mft0); return Status; }
-    Vcb->MasterFileTable = Mft0;
-
-    PNTFS_ATTR_CONTEXT MftCtx = NULL;
-    Status = FindAttribute(Vcb, Mft0, AttributeData, L"", 0, &MftCtx, &Vcb->MftDataOffset);
-    if (!NT_SUCCESS(Status)) { free(Mft0); return Status; }
-    Vcb->MFTContext = MftCtx;
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-ResetImage(PDEVICE_EXTENSION Vcb, const char *imgpath)
-{
-    char cmd[512];
-    NTSTATUS Status;
-
-    if (g_disk_fd >= 0) {
-        close(g_disk_fd);
-        g_disk_fd = -1;
-    }
-    if (Vcb->MFTContext) {
-        ReleaseAttributeContext(Vcb->MFTContext);
-        Vcb->MFTContext = NULL;
-    }
-    if (Vcb->MasterFileTable) {
-        free(Vcb->MasterFileTable);
-        Vcb->MasterFileTable = NULL;
-    }
-    if (Vcb->MftBitmapBuffer) {
-        ExFreePoolWithTag(Vcb->MftBitmapBuffer, TAG_NTFS);
-        Vcb->MftBitmapBuffer = NULL;
-        Vcb->MftBitmapData = NULL;
-        Vcb->MftBitmapSize = 0;
-    }
-
-    /* 512-byte clusters: 16 list entries per cluster, so 40 links force both
-     * the resident->non-resident conversion AND multi-cluster growth. */
-    snprintf(cmd, sizeof(cmd),
-             "dd if=/dev/zero of=%s bs=1M count=64 status=none 2>/dev/null && "
-             "mkntfs -F -s 512 -c 512 -L NResList %s >/dev/null 2>&1",
-             imgpath, imgpath);
-    if (system(cmd) != 0) return STATUS_UNSUCCESSFUL;
-
-    g_disk_fd = open(imgpath, O_RDWR);
-    if (g_disk_fd < 0) return STATUS_UNSUCCESSFUL;
-
-    Status = InitVcb(Vcb);
-    if (!NT_SUCCESS(Status)) return Status;
-    Status = SetupMft(Vcb);
-    return Status;
-}
-
-/* ---- Test helpers ---- */
-
-#define BASE_MFT      NTFS_FILE_FIRST_USER_FILE   /* slot 16 */
-#define LINK_COUNT    40
-#define LIST_ITEM_HDR 0x1A
-
-static ULONG
-MakeFn(PFILENAME_ATTRIBUTE Fn, ULONG BufSize, int idx)
-{
-    char tmp[64];
-    int n = snprintf(tmp, sizeof(tmp), "hardlink_test_name_%02d", idx);
-    int i;
-
-    memset(Fn, 0, BufSize);
-    Fn->DirectoryFileReferenceNumber = ((ULONGLONG)NTFS_FILE_ROOT << 48) | NTFS_FILE_ROOT;
-    Fn->NameLength = (UCHAR)n;
-    Fn->NameType = NTFS_FILE_NAME_POSIX;
-    for (i = 0; i < n; i++)
-        Fn->Name[i] = (WCHAR)tmp[i];
-    return FIELD_OFFSET(FILENAME_ATTRIBUTE, Name) + n * sizeof(WCHAR);
-}
+static NTFS_FIXTURE Fix;
+static ULONGLONG BaseMft;
+static char Names[LINK_COUNT][32];
 
 static PNTFS_ATTR_RECORD
 FindListAttr(PFILE_RECORD_HEADER FR)
 {
-    PNTFS_ATTR_RECORD Walker = (PNTFS_ATTR_RECORD)((ULONG_PTR)FR + FR->AttributeOffset);
-    while (Walker->Type != AttributeEnd && Walker->Length > 0) {
-        if (Walker->Type == AttributeAttributeList)
-            return Walker;
-        Walker = (PNTFS_ATTR_RECORD)((ULONG_PTR)Walker + Walker->Length);
-        if ((ULONG_PTR)Walker >= (ULONG_PTR)FR + FR->BytesInUse)
-            break;
+    PNTFS_ATTR_RECORD A = (PNTFS_ATTR_RECORD)((ULONG_PTR)FR + FR->AttributeOffset);
+    while (A->Type != AttributeEnd && A->Length > 0 && (ULONG_PTR)A < (ULONG_PTR)FR + FR->BytesInUse)
+    {
+        if (A->Type == AttributeAttributeList)
+            return A;
+        A = (PNTFS_ATTR_RECORD)((ULONG_PTR)A + A->Length);
     }
     return NULL;
 }
 
-/* Count resident $FILE_NAME attributes in a record; mark seen[] for every
- * name that matches our generated set. */
-static ULONG
-CollectRecordNames(PFILE_RECORD_HEADER FR, int *seen)
-{
-    PNTFS_ATTR_RECORD Walker = (PNTFS_ATTR_RECORD)((ULONG_PTR)FR + FR->AttributeOffset);
-    ULONG Count = 0;
-
-    while (Walker->Type != AttributeEnd && Walker->Length > 0) {
-        if (Walker->Type == AttributeFileName && !Walker->IsNonResident) {
-            PFILENAME_ATTRIBUTE Fn =
-                (PFILENAME_ATTRIBUTE)((ULONG_PTR)Walker + Walker->Resident.ValueOffset);
-            int i, k;
-            char name[64];
-            for (i = 0; i < Fn->NameLength && i < 63; i++)
-                name[i] = (char)Fn->Name[i];
-            name[i] = 0;
-            Count++;
-            for (k = 0; k < LINK_COUNT; k++) {
-                char want[64];
-                snprintf(want, sizeof(want), "hardlink_test_name_%02d", k);
-                if (strcmp(name, want) == 0) {
-                    seen[k]++;
-                    break;
-                }
-            }
-        }
-        Walker = (PNTFS_ATTR_RECORD)((ULONG_PTR)Walker + Walker->Length);
-        if ((ULONG_PTR)Walker >= (ULONG_PTR)FR + FR->BytesInUse)
-            break;
-    }
-    return Count;
-}
-
-/* Decode the non-resident list's runlist into (lcn,count) pairs. */
+/* The list's runs, decoded with the driver's mapping-pair decoder. */
 static int
-GetListRuns(PNTFS_ATTR_RECORD ListAttr, ULONGLONG *Lcns, ULONGLONG *Counts, int MaxRuns)
+GetListRuns(PNTFS_ATTR_RECORD A, ULONGLONG *Lcns, ULONGLONG *Counts, int Max)
 {
-    PUCHAR Run = (PUCHAR)ListAttr + ListAttr->NonResident.MappingPairsOffset;
-    LONGLONG Delta;
-    ULONGLONG Len;
-    LONGLONG Lcn = 0;
+    PNTFS_ATTR_CONTEXT Ctx = PrepareAttributeContext(A);
+    LONGLONG Vcn = 0, Lcn, Count;
     int n = 0;
 
-    while (*Run != 0 && n < MaxRuns) {
-        Run = DecodeRun(Run, &Delta, &Len);
-        if (Delta == -1)
-            continue;
-        Lcn += Delta;
-        Lcns[n] = (ULONGLONG)Lcn;
-        Counts[n] = Len;
+    if (Ctx == NULL)
+        return -1;
+    while (n < Max && FsRtlGetNextLargeMcbEntry(&Ctx->DataRunsMCB, n, &Vcn, &Lcn, &Count))
+    {
+        if (Lcn >= 0)
+        {
+            Lcns[n] = (ULONGLONG)Lcn;
+            Counts[n] = (ULONGLONG)Count;
+        }
         n++;
+    }
+    ReleaseAttributeContext(Ctx);
+    return n;
+}
+
+/* One bit of $Bitmap as the disk has it. */
+static int
+BitmapBit(ULONGLONG Lcn)
+{
+    PDEVICE_EXTENSION Vcb = Fix.Vcb;
+    PFILE_RECORD_HEADER FR = malloc(Vcb->NtfsInfo.BytesPerFileRecord);
+    PNTFS_ATTR_CONTEXT Ctx = NULL;
+    UCHAR Byte = 0;
+    int Bit = -1;
+
+    if (NT_SUCCESS(ReadFileRecord(Vcb, NTFS_FILE_BITMAP, FR)) &&
+        NT_SUCCESS(FindAttribute(Vcb, FR, AttributeData, L"", 0, &Ctx, NULL)))
+    {
+        if (ReadAttribute(Vcb, Ctx, Lcn / 8, (PCHAR)&Byte, 1) == 1)
+            Bit = (Byte >> (Lcn % 8)) & 1;
+        ReleaseAttributeContext(Ctx);
+    }
+    free(FR);
+    return Bit;
+}
+
+/* Marks every name of the file found in one record; returns how many. */
+static ULONG
+CollectRecordNames(PFILE_RECORD_HEADER FR, int *Seen)
+{
+    PNTFS_ATTR_RECORD A = (PNTFS_ATTR_RECORD)((ULONG_PTR)FR + FR->AttributeOffset);
+    ULONG Found = 0;
+
+    while (A->Type != AttributeEnd && A->Length > 0 && (ULONG_PTR)A < (ULONG_PTR)FR + FR->BytesInUse)
+    {
+        if (A->Type == AttributeFileName && !A->IsNonResident)
+        {
+            PFILENAME_ATTRIBUTE Fn = (PFILENAME_ATTRIBUTE)((ULONG_PTR)A + A->Resident.ValueOffset);
+            char Name[64];
+            int i, k;
+
+            if (Fn->NameType != NTFS_FILE_NAME_DOS)
+            {
+                for (i = 0; i < Fn->NameLength && i < 63; i++)
+                    Name[i] = (char)Fn->Name[i];
+                Name[i] = 0;
+                for (k = 0; k < LINK_COUNT; k++)
+                    if (!strcmp(Name, Names[k]))
+                        Seen[k]++;
+                Found++;
+            }
+        }
+        A = (PNTFS_ATTR_RECORD)((ULONG_PTR)A + A->Length);
+    }
+    return Found;
+}
+
+/* Whether record FR holds an attribute of this type and instance. */
+static BOOLEAN
+RecordHas(PFILE_RECORD_HEADER FR, ULONG Type, USHORT Instance)
+{
+    PNTFS_ATTR_RECORD A = (PNTFS_ATTR_RECORD)((ULONG_PTR)FR + FR->AttributeOffset);
+    while (A->Type != AttributeEnd && A->Length > 0 && (ULONG_PTR)A < (ULONG_PTR)FR + FR->BytesInUse)
+    {
+        if (A->Type == Type && A->Instance == Instance)
+            return TRUE;
+        A = (PNTFS_ATTR_RECORD)((ULONG_PTR)A + A->Length);
+    }
+    return FALSE;
+}
+
+static ULONG
+CountAttributes(PFILE_RECORD_HEADER FR)
+{
+    PNTFS_ATTR_RECORD A = (PNTFS_ATTR_RECORD)((ULONG_PTR)FR + FR->AttributeOffset);
+    ULONG n = 0;
+    while (A->Type != AttributeEnd && A->Length > 0 && (ULONG_PTR)A < (ULONG_PTR)FR + FR->BytesInUse)
+    {
+        if (A->Type != AttributeAttributeList)
+            n++;
+        A = (PNTFS_ATTR_RECORD)((ULONG_PTR)A + A->Length);
     }
     return n;
 }
 
-/* Is a volume-bitmap bit set? */
+/* Phase 3: sorted, complete, back-referenced, every name once. */
 static int
-BitmapBit(PDEVICE_EXTENSION Vcb, ULONGLONG Lcn)
+CheckListRoundTrip(PFILE_RECORD_HEADER FR, ULONG ExpectNames)
 {
-    PFILE_RECORD_HEADER BitmapRecord;
-    PNTFS_ATTR_CONTEXT DataContext;
-    ULONG BitmapDataSize;
-    PUCHAR BitmapData;
-    int bit = -1;
-
-    BitmapRecord = ExAllocateFromNPagedLookasideList(&Vcb->FileRecLookasideList);
-    if (!BitmapRecord) return -1;
-    if (!NT_SUCCESS(ReadFileRecord(Vcb, NTFS_FILE_BITMAP, BitmapRecord))) goto out;
-    if (!NT_SUCCESS(FindAttribute(Vcb, BitmapRecord, AttributeData, L"", 0, &DataContext, NULL))) goto out;
-    BitmapDataSize = (ULONG)AttributeDataLength(DataContext->pRecord);
-    BitmapData = (PUCHAR)calloc(1, BitmapDataSize + 4);
-    ReadAttribute(Vcb, DataContext, 0, (PCHAR)BitmapData, BitmapDataSize);
-    bit = (BitmapData[Lcn / 8] >> (Lcn % 8)) & 1;
-    free(BitmapData);
-    ReleaseAttributeContext(DataContext);
-out:
-    ExFreeToNPagedLookasideList(&Vcb->FileRecLookasideList, BitmapRecord);
-    return bit;
-}
-
-/* ---- The test ---- */
-
-static int
-BuildManyLinks(PDEVICE_EXTENSION Vcb, PFILE_RECORD_HEADER FR)
-{
-    UCHAR FnBuf[256];
-    PFILENAME_ATTRIBUTE Fn = (PFILENAME_ATTRIBUTE)FnBuf;
+    PDEVICE_EXTENSION Vcb = Fix.Vcb;
+    PNTFS_ATTRIBUTE_LIST_ITEM List = NULL;
+    PFILE_RECORD_HEADER Child = malloc(Vcb->NtfsInfo.BytesPerFileRecord);
+    ULONGLONG Children[64];
+    ULONG NChildren = 0, Length = 0, Pos, PrevType = 0, Entries = 0, Attributes, Total = 0, i;
+    int Seen[LINK_COUNT];
     NTSTATUS Status;
-    int i;
 
-    /* Fresh base record with $STANDARD_INFORMATION, persisted at slot 16. */
+    memset(Seen, 0, sizeof(Seen));
+    Status = NtfsReadAttributeList(Vcb, FR, &List, &Length);
+    CHECK(NT_SUCCESS(Status), "read list 0x%x", (unsigned)Status);
+    if (!NT_SUCCESS(Status))
     {
-        PFILE_RECORD_HEADER New = NtfsCreateEmptyFileRecord(Vcb);
-        PNTFS_ATTR_RECORD End;
-        if (!New) return 1;
-        New->MFTRecordNumber = BASE_MFT;
-        End = (PNTFS_ATTR_RECORD)((ULONG_PTR)New + New->AttributeOffset);
-        AddStandardInformation(New, End, 0);
-        Status = UpdateFileRecord(Vcb, BASE_MFT, New);
-        free(New);
-        if (!NT_SUCCESS(Status)) {
-            fprintf(stderr, "  UpdateFileRecord(base init) failed 0x%x\n", (unsigned)Status);
-            return 1;
-        }
-    }
-
-    /* Add LINK_COUNT names the way AddNewFn does: resident until DISK_FULL,
-     * then through the spill machinery.  Persist + re-read the base each
-     * iteration so every step round-trips through the on-disk encoding. */
-    for (i = 0; i < LINK_COUNT; i++) {
-        ULONG FnLen;
-
-        Status = ReadFileRecord(Vcb, BASE_MFT, FR);
-        if (!NT_SUCCESS(Status)) {
-            fprintf(stderr, "  ReadFileRecord(base) failed 0x%x at link %d\n", (unsigned)Status, i);
-            return 1;
-        }
-
-        FnLen = MakeFn(Fn, sizeof(FnBuf), i);
-        Status = AddResidentAttribute(Vcb, FR, AttributeFileName, NULL, 0, Fn, FnLen);
-        if (Status == STATUS_DISK_FULL)
-            Status = NtfsAddHardLinkSpill(Vcb, FR, Fn, FnLen);
-        if (!NT_SUCCESS(Status)) {
-            fprintf(stderr, "  adding link %d failed 0x%x\n", i, (unsigned)Status);
-            return 1;
-        }
-
-        FR->LinkCount++;
-        Status = UpdateFileRecord(Vcb, BASE_MFT, FR);
-        if (!NT_SUCCESS(Status)) {
-            fprintf(stderr, "  UpdateFileRecord(base) failed 0x%x at link %d\n", (unsigned)Status, i);
-            return 1;
-        }
-    }
-
-    Status = ReadFileRecord(Vcb, BASE_MFT, FR);
-    if (!NT_SUCCESS(Status)) {
-        fprintf(stderr, "  final ReadFileRecord(base) failed 0x%x\n", (unsigned)Status);
+        free(Child);
         return 1;
     }
+    Total += CollectRecordNames(FR, Seen);
+    Attributes = CountAttributes(FR);
+    for (Pos = 0; Pos + (FIELD_OFFSET(NTFS_ATTRIBUTE_LIST_ITEM, Instance) + sizeof(USHORT)) <= Length;)
+    {
+        PNTFS_ATTRIBUTE_LIST_ITEM Item = (PNTFS_ATTRIBUTE_LIST_ITEM)((PUCHAR)List + Pos);
+        ULONGLONG Rec = Item->MFTIndex & NTFS_MFT_MASK;
+
+        if (Item->Length == 0)
+            break;
+        CHECK(Item->Type >= PrevType, "entries not sorted (0x%lx after 0x%lx)",
+              (unsigned long)Item->Type, (unsigned long)PrevType);
+        PrevType = Item->Type;
+        Entries++;
+        if (Rec == BaseMft)
+        {
+            CHECK(RecordHas(FR, Item->Type, Item->Instance), "base entry (type 0x%lx inst %u) has no attribute",
+                  (unsigned long)Item->Type, Item->Instance);
+        }
+        else
+        {
+            for (i = 0; i < NChildren && Children[i] != Rec; i++)
+                ;
+            Status = ReadFileRecord(Vcb, Rec, Child);
+            CHECK(NT_SUCCESS(Status), "extension record %llu unreadable 0x%x", (unsigned long long)Rec,
+                  (unsigned)Status);
+            if (NT_SUCCESS(Status))
+            {
+                CHECK((Child->BaseFileRecord & NTFS_MFT_MASK) == BaseMft, "record %llu backref %llx != base",
+                      (unsigned long long)Rec, (unsigned long long)Child->BaseFileRecord);
+                CHECK(RecordHas(Child, Item->Type, Item->Instance), "entry (type 0x%lx inst %u) not in record %llu",
+                      (unsigned long)Item->Type, Item->Instance, (unsigned long long)Rec);
+                if (i == NChildren && NChildren < 64)
+                {
+                    Children[NChildren++] = Rec;
+                    Total += CollectRecordNames(Child, Seen);
+                    Attributes += CountAttributes(Child);
+                }
+            }
+        }
+        Pos += Item->Length;
+    }
+    CHECK(Entries == Attributes, "%lu list entries but %lu attributes (list incomplete)",
+          (unsigned long)Entries, (unsigned long)Attributes);
+    CHECK(Total == ExpectNames, "%lu names on disk, expected %lu", (unsigned long)Total,
+          (unsigned long)ExpectNames);
+    for (i = 0; i < LINK_COUNT && ExpectNames == LINK_COUNT; i++)
+        CHECK(Seen[i] == 1, "name '%s' seen %d times", Names[i], Seen[i]);
+    ExFreePoolWithTag(List, TAG_NTFS);
+    free(Child);
     return 0;
 }
 
 int main(int argc, char *argv[])
 {
-    DEVICE_EXTENSION Vcb;
-    const char *imgpath = "/tmp/test_attrlist_nonresident.img";
+    const char *imgpath = argc >= 2 ? argv[1] : "/tmp/test_attrlist_nonresident.img";
+    PDEVICE_EXTENSION Vcb;
     PFILE_RECORD_HEADER FR;
     PNTFS_ATTR_RECORD ListAttr;
-    PUCHAR Value = NULL;
-    ULONG ValueLen = 0;
-    ULONGLONG RunLcns[16], RunCounts[16];
-    int RunCount = 0;
-    ULONG EntryCount, BaseNames;
-    int seen[LINK_COUNT];
+    ULONGLONG RunLcns[32], RunCounts[32];
+    int RunCount, i;
     NTSTATUS Status;
-    int i, failures = 0;
 
     setbuf(stdout, NULL);
-    setbuf(stderr, NULL);
-    if (argc >= 2) imgpath = argv[1];
+    for (i = 0; i < LINK_COUNT; i++)
+        sprintf(Names[i], i == 0 ? "base" : "VeryLongHardLinkAliasName%02d", i);
 
-    memset(&Vcb, 0, sizeof(Vcb));
-    memset(&_NtfsGlobalDataStorage, 0, sizeof(_NtfsGlobalDataStorage));
-    ExInitializeNPagedLookasideList(&Vcb.FileRecLookasideList, NULL, NULL, 0, 1024, 0, 0);
-    ExInitializeNPagedLookasideList(&NtfsGlobalData->AttrCtxtLookasideList, NULL, NULL, 0,
-                                    sizeof(NTFS_ATTR_CONTEXT), 0, 0);
-
-    if (ResetImage(&Vcb, imgpath) != STATUS_SUCCESS) {
-        fprintf(stderr, "ResetImage failed (is mkntfs installed?)\n");
-        return 1;
+    if (NtfsFixtureFormat(imgpath, 64ULL << 20, 512, 512, NULL) != 0)
+        return 2;
+    Status = NtfsFixtureAttach(&Fix, imgpath, 0, 0, 512, FALSE, FALSE);
+    if (NT_SUCCESS(Status))
+        Status = NtfsFixtureMount(&Fix);
+    if (!NT_SUCCESS(Status))
+    {
+        fprintf(stderr, "mount failed 0x%x\n", (unsigned)Status);
+        return 2;
     }
-    printf("volume: %lu bytes/cluster, %lu bytes/record\n",
-           (unsigned long)Vcb.NtfsInfo.BytesPerCluster,
-           (unsigned long)Vcb.NtfsInfo.BytesPerFileRecord);
+    Vcb = Fix.Vcb;
+    printf("volume: %lu bytes/cluster, %lu bytes/record\n", (unsigned long)Vcb->NtfsInfo.BytesPerCluster,
+           (unsigned long)Vcb->NtfsInfo.BytesPerFileRecord);
+    FR = malloc(Vcb->NtfsInfo.BytesPerFileRecord);
 
-    FR = ExAllocateFromNPagedLookasideList(&Vcb.FileRecLookasideList);
-
-    /* === Phase 1: build 40 links, forcing conversion + growth === */
-    printf("\n=== Phase 1: %d hard links through the spill machinery ===\n", LINK_COUNT);
-    if (BuildManyLinks(&Vcb, FR))
-        return 1;
-
-    ListAttr = FindListAttr(FR);
-    if (!ListAttr) {
-        fprintf(stderr, "  FAIL: no $ATTRIBUTE_LIST in base record\n");
-        return 1;
+    /* === Phase 1: 40 names === */
+    Status = HlCreateFile(&Fix, "", Names[0], &BaseMft, NULL, 0);
+    CHECK(NT_SUCCESS(Status), "create 0x%x", (unsigned)Status);
+    for (i = 1; i < LINK_COUNT && NT_SUCCESS(Status); i++)
+    {
+        Status = HlAddLink(&Fix, "", Names[0], Names[i]);
+        CHECK(NT_SUCCESS(Status), "link %d '%s' 0x%x", i, Names[i], (unsigned)Status);
     }
-    if (!ListAttr->IsNonResident) {
-        fprintf(stderr, "  FAIL: $ATTRIBUTE_LIST still resident after %d links (ValueLength=%lu)\n",
-                LINK_COUNT, (unsigned long)ListAttr->Resident.ValueLength);
+    if (g_fail)
+        return 1;
+    Status = ReadFileRecord(Vcb, BaseMft, FR);
+    ListAttr = NT_SUCCESS(Status) ? FindListAttr(FR) : NULL;
+    if (ListAttr == NULL || !ListAttr->IsNonResident)
+    {
+        fprintf(stderr, "  FAIL: no non-resident $ATTRIBUTE_LIST after %d names\n", LINK_COUNT);
         return 1;
     }
     printf("  list is non-resident: DataSize=%llu AllocatedSize=%llu HighestVCN=%llu\n",
            (unsigned long long)ListAttr->NonResident.DataSize,
            (unsigned long long)ListAttr->NonResident.AllocatedSize,
            (unsigned long long)ListAttr->NonResident.HighestVCN);
+    CHECK(ListAttr->NonResident.LowestVCN == 0 && ListAttr->NonResident.MappingPairsOffset == 0x40 &&
+          ListAttr->NameLength == 0 && ListAttr->NonResident.CompressionUnit == 0 &&
+          ListAttr->NonResident.InitializedSize == ListAttr->NonResident.DataSize &&
+          (ULONGLONG)ListAttr->NonResident.AllocatedSize ==
+              (ListAttr->NonResident.HighestVCN + 1) * Vcb->NtfsInfo.BytesPerCluster &&
+          ListAttr->NonResident.DataSize <= ListAttr->NonResident.AllocatedSize,
+          "non-resident header inconsistent");
+    CHECK(ListAttr->NonResident.HighestVCN >= 1, "expected multi-cluster growth (HighestVCN=%llu)",
+          (unsigned long long)ListAttr->NonResident.HighestVCN);
 
-    /* Header invariants. */
-    if (ListAttr->NonResident.LowestVCN != 0 ||
-        ListAttr->NonResident.MappingPairsOffset != 0x40 ||
-        ListAttr->NameLength != 0 ||
-        ListAttr->NonResident.CompressionUnit != 0 ||
-        ListAttr->NonResident.InitializedSize != ListAttr->NonResident.DataSize ||
-        (ULONGLONG)ListAttr->NonResident.AllocatedSize !=
-            (ListAttr->NonResident.HighestVCN + 1) * Vcb.NtfsInfo.BytesPerCluster ||
-        (ULONGLONG)ListAttr->NonResident.DataSize > (ULONGLONG)ListAttr->NonResident.AllocatedSize) {
-        fprintf(stderr, "  FAIL: non-resident header inconsistent\n");
-        return 1;
-    }
-    if (ListAttr->NonResident.HighestVCN < 1) {
-        fprintf(stderr, "  FAIL: expected multi-cluster growth (HighestVCN=%llu)\n",
-                (unsigned long long)ListAttr->NonResident.HighestVCN);
-        return 1;
-    }
-    printf("  header invariants OK (multi-cluster: %llu clusters)\n",
-           (unsigned long long)ListAttr->NonResident.HighestVCN + 1);
-
-    /* Cluster accounting: every list cluster marked in $Bitmap. */
-    RunCount = GetListRuns(ListAttr, RunLcns, RunCounts, 16);
-    for (i = 0; i < RunCount; i++) {
-        ULONGLONG c;
-        for (c = 0; c < RunCounts[i]; c++) {
-            if (BitmapBit(&Vcb, RunLcns[i] + c) != 1) {
-                fprintf(stderr, "  FAIL: list cluster LCN %llu not marked in $Bitmap\n",
-                        (unsigned long long)(RunLcns[i] + c));
-                return 1;
-            }
-        }
-    }
-    printf("  %d run(s), all list clusters marked in $Bitmap\n", RunCount);
-
-    /* Read the list back through the driver's reader and verify every name
-     * lands exactly once across base + children. */
-    Status = NtfsReadAttributeListValue(&Vcb, ListAttr, &Value, &ValueLen);
-    if (!NT_SUCCESS(Status)) {
-        fprintf(stderr, "  FAIL: NtfsReadAttributeListValue 0x%x\n", (unsigned)Status);
-        return 1;
-    }
-    if (ValueLen != (ULONG)ListAttr->NonResident.DataSize) {
-        fprintf(stderr, "  FAIL: read length %lu != DataSize\n", (unsigned long)ValueLen);
-        return 1;
-    }
-
-    memset(seen, 0, sizeof(seen));
-    BaseNames = CollectRecordNames(FR, seen);
-
-    /* Windows requires the list to describe EVERY attribute of the file:
-     * base-pointing entries for $STANDARD_INFORMATION and the base
-     * $FILE_NAMEs, child-pointing entries for the spilled names - all in
-     * ascending type order. */
-    EntryCount = 0;
+    /* === Phase 2: cluster accounting === */
+    RunCount = GetListRuns(ListAttr, RunLcns, RunCounts, 32);
+    CHECK(RunCount > 0, "list runs");
+    for (i = 0; i < RunCount; i++)
     {
-        ULONG Pos = 0;
-        ULONG PrevType = 0;
-        ULONG BaseEntries = 0;
-        ULONG BaseAttrs = 0;
-        PFILE_RECORD_HEADER Child = ExAllocateFromNPagedLookasideList(&Vcb.FileRecLookasideList);
-
-        /* Count base attributes (excluding the list itself). */
-        {
-            PNTFS_ATTR_RECORD A = (PNTFS_ATTR_RECORD)((ULONG_PTR)FR + FR->AttributeOffset);
-            while (A->Type != AttributeEnd && A->Length > 0 &&
-                   (ULONG_PTR)A < (ULONG_PTR)FR + FR->BytesInUse) {
-                if (A->Type != AttributeAttributeList)
-                    BaseAttrs++;
-                A = (PNTFS_ATTR_RECORD)((ULONG_PTR)A + A->Length);
-            }
-        }
-
-        while (Pos + LIST_ITEM_HDR <= ValueLen) {
-            PNTFS_ATTRIBUTE_LIST_ITEM Item = (PNTFS_ATTRIBUTE_LIST_ITEM)(Value + Pos);
-            ULONGLONG ChildIdx;
-            if (Item->Length == 0) break;
-            if (Item->Type < PrevType) {
-                fprintf(stderr, "  FAIL: entries not sorted (0x%lx after 0x%lx)\n",
-                        (unsigned long)Item->Type, (unsigned long)PrevType);
-                return 1;
-            }
-            PrevType = Item->Type;
-
-            ChildIdx = Item->MFTIndex & NTFS_MFT_MASK;
-            if (ChildIdx == BASE_MFT) {
-                /* Base-pointing entry: must describe an actual base attribute. */
-                PNTFS_ATTR_RECORD A = (PNTFS_ATTR_RECORD)((ULONG_PTR)FR + FR->AttributeOffset);
-                int Found = 0;
-                while (A->Type != AttributeEnd && A->Length > 0 &&
-                       (ULONG_PTR)A < (ULONG_PTR)FR + FR->BytesInUse) {
-                    if (A->Type == Item->Type && A->Instance == Item->Instance) {
-                        Found = 1;
-                        break;
-                    }
-                    A = (PNTFS_ATTR_RECORD)((ULONG_PTR)A + A->Length);
-                }
-                if (!Found) {
-                    fprintf(stderr, "  FAIL: base entry (type 0x%lx inst %u) has no base attribute\n",
-                            (unsigned long)Item->Type, Item->Instance);
-                    return 1;
-                }
-                BaseEntries++;
-                Pos += Item->Length;
-                continue;
-            }
-
-            /* Child-pointing entry: only spilled $FILE_NAMEs here. */
-            if (Item->Type != AttributeFileName || Item->Length != 0x20 || Item->NameLength != 0) {
-                fprintf(stderr, "  FAIL: malformed child entry at +0x%lx (type 0x%lx len %u)\n",
-                        (unsigned long)Pos, (unsigned long)Item->Type, Item->Length);
-                return 1;
-            }
-            Status = ReadFileRecord(&Vcb, ChildIdx, Child);
-            if (!NT_SUCCESS(Status)) {
-                fprintf(stderr, "  FAIL: child MFT %llu unreadable 0x%x\n",
-                        (unsigned long long)ChildIdx, (unsigned)Status);
-                return 1;
-            }
-            if ((Child->BaseFileRecord & NTFS_MFT_MASK) != BASE_MFT) {
-                fprintf(stderr, "  FAIL: child %llu backref %llx != base\n",
-                        (unsigned long long)ChildIdx,
-                        (unsigned long long)Child->BaseFileRecord);
-                return 1;
-            }
-            if (CollectRecordNames(Child, seen) != 1) {
-                fprintf(stderr, "  FAIL: child %llu doesn't hold exactly one $FILE_NAME\n",
-                        (unsigned long long)ChildIdx);
-                return 1;
-            }
-            EntryCount++;
-            Pos += Item->Length;
-        }
-        ExFreeToNPagedLookasideList(&Vcb.FileRecLookasideList, Child);
-
-        if (BaseEntries != BaseAttrs) {
-            fprintf(stderr, "  FAIL: %lu base entries but %lu base attributes (list incomplete)\n",
-                    (unsigned long)BaseEntries, (unsigned long)BaseAttrs);
-            return 1;
-        }
-        printf("  list is COMPLETE: %lu base-pointing entries cover all base attributes\n",
-               (unsigned long)BaseEntries);
-    }
-    free(Value);
-    Value = NULL;
-
-    if (BaseNames + EntryCount != LINK_COUNT) {
-        fprintf(stderr, "  FAIL: base names %lu + spilled %lu != %d\n",
-                (unsigned long)BaseNames, (unsigned long)EntryCount, LINK_COUNT);
-        return 1;
-    }
-    for (i = 0; i < LINK_COUNT; i++) {
-        if (seen[i] != 1) {
-            fprintf(stderr, "  FAIL: name %02d seen %d times (expected 1)\n", i, seen[i]);
-            return 1;
-        }
-    }
-    printf("  all %d names present exactly once (%lu in base, %lu spilled)\n",
-           LINK_COUNT, (unsigned long)BaseNames, (unsigned long)EntryCount);
-    printf("  PASS: conversion + non-resident growth + round-trip\n");
-
-    /* With "phase1" as argv[2], stop here and leave the image intact so
-     * external tools (ntfsinfo/ntfs-3g, ntfslib chkdsk) can inspect it. */
-    if (argc >= 3 && strcmp(argv[2], "phase1") == 0) {
-        if (g_disk_fd >= 0) close(g_disk_fd);
-        printf("\n(phase1-only run: image left at %s for external inspection)\n", imgpath);
-        return 0;
-    }
-
-    /* === Phase 2: spilled-entry removal (unlink-path list half) === */
-    printf("\n=== Phase 2: removals shrink the list and trim tail clusters ===\n");
-    {
-        ULONG OrigClusters = (ULONG)(ListAttr->NonResident.HighestVCN + 1);
-        ULONG Remaining = EntryCount;
-        ULONG BaseEntryBytes = 0;
-
-        /* Bytes taken by the base-pointing entries (they stay - the list
-         * must keep describing the base attributes). */
-        {
-            ULONG Pos = 0;
-            Status = NtfsReadAttributeListValue(&Vcb, ListAttr, &Value, &ValueLen);
-            if (!NT_SUCCESS(Status)) return 1;
-            while (Pos + LIST_ITEM_HDR <= ValueLen) {
-                PNTFS_ATTRIBUTE_LIST_ITEM Item = (PNTFS_ATTRIBUTE_LIST_ITEM)(Value + Pos);
-                if (Item->Length == 0) break;
-                if ((Item->MFTIndex & NTFS_MFT_MASK) == BASE_MFT)
-                    BaseEntryBytes += Item->Length;
-                Pos += Item->Length;
-            }
-            free(Value);
-            Value = NULL;
-        }
-
-        while (Remaining > 0) {
-            ULONG Pick = Remaining / 2;   /* middle-ish spilled entry each time */
-            ULONG Pos = 0, SpilledSeen = 0, CutOff = MAXULONG, CutLen = 0;
-
-            ListAttr = FindListAttr(FR);
-            if (!ListAttr || !ListAttr->IsNonResident) {
-                fprintf(stderr, "  FAIL: list attribute lost mid-removal (remaining=%lu)\n",
-                        (unsigned long)Remaining);
-                return 1;
-            }
-            Status = NtfsReadAttributeListValue(&Vcb, ListAttr, &Value, &ValueLen);
-            if (!NT_SUCCESS(Status)) {
-                fprintf(stderr, "  FAIL: read list 0x%x\n", (unsigned)Status);
-                return 1;
-            }
-
-            /* Locate the Pick-th CHILD-pointing entry and cut it out (what
-             * NtfsRemoveFileNameListEntry does for the matching child). */
-            while (Pos + LIST_ITEM_HDR <= ValueLen) {
-                PNTFS_ATTRIBUTE_LIST_ITEM Item = (PNTFS_ATTRIBUTE_LIST_ITEM)(Value + Pos);
-                if (Item->Length == 0) break;
-                if ((Item->MFTIndex & NTFS_MFT_MASK) != BASE_MFT) {
-                    if (SpilledSeen == Pick) {
-                        CutOff = Pos;
-                        CutLen = Item->Length;
-                        break;
-                    }
-                    SpilledSeen++;
-                }
-                Pos += Item->Length;
-            }
-            if (CutOff == MAXULONG) {
-                fprintf(stderr, "  FAIL: spilled entry #%lu not found\n", (unsigned long)Pick);
-                return 1;
-            }
-            memmove(Value + CutOff, Value + CutOff + CutLen, ValueLen - CutOff - CutLen);
-            Status = NtfsNonResidentListWriteValue(&Vcb, FR, ListAttr, Value, ValueLen - CutLen);
-            free(Value);
-            Value = NULL;
-            if (!NT_SUCCESS(Status)) {
-                fprintf(stderr, "  FAIL: NtfsNonResidentListWriteValue 0x%x (remaining=%lu)\n",
-                        (unsigned)Status, (unsigned long)Remaining);
-                return 1;
-            }
-            Remaining--;
-
-            Status = UpdateFileRecord(&Vcb, BASE_MFT, FR);
-            if (!NT_SUCCESS(Status)) {
-                fprintf(stderr, "  FAIL: persist after removal 0x%x\n", (unsigned)Status);
-                return 1;
-            }
-            Status = ReadFileRecord(&Vcb, BASE_MFT, FR);
-            if (!NT_SUCCESS(Status)) {
-                fprintf(stderr, "  FAIL: re-read after removal 0x%x\n", (unsigned)Status);
-                return 1;
-            }
-
-            ListAttr = FindListAttr(FR);
-            if (!ListAttr || !ListAttr->IsNonResident ||
-                (ULONG)ListAttr->NonResident.DataSize != BaseEntryBytes + Remaining * 0x20) {
-                fprintf(stderr, "  FAIL: DataSize %llu != base %lu + %lu spilled after removal\n",
-                        ListAttr ? (unsigned long long)ListAttr->NonResident.DataSize : 0ULL,
-                        (unsigned long)BaseEntryBytes, (unsigned long)Remaining);
-                return 1;
-            }
-            if ((ULONGLONG)ListAttr->NonResident.AllocatedSize !=
-                    (ULONGLONG)ROUND_UP(BaseEntryBytes + Remaining * 0x20, Vcb.NtfsInfo.BytesPerCluster)) {
-                fprintf(stderr, "  FAIL: tail clusters not trimmed (Allocated=%llu)\n",
-                        (unsigned long long)ListAttr->NonResident.AllocatedSize);
-                return 1;
-            }
-        }
-
-        /* The list survives (it still describes the base attributes), shrunk
-         * to its minimal allocation; the freed tail clusters must be back in
-         * the bitmap. */
-        {
-            ULONGLONG CurLcns[16], CurCounts[16];
-            int CurRunCount = GetListRuns(ListAttr, CurLcns, CurCounts, 16);
-            ULONG StillUsed = 0;
-
-            for (i = 0; i < RunCount; i++) {
-                ULONGLONG c;
-                for (c = 0; c < RunCounts[i]; c++) {
-                    ULONGLONG Lcn = RunLcns[i] + c;
-                    int InCurrent = 0, j;
-                    ULONGLONG d;
-                    for (j = 0; j < CurRunCount && !InCurrent; j++)
-                        for (d = 0; d < CurCounts[j]; d++)
-                            if (CurLcns[j] + d == Lcn) { InCurrent = 1; break; }
-                    if (BitmapBit(&Vcb, Lcn) != (InCurrent ? 1 : 0)) {
-                        fprintf(stderr, "  FAIL: LCN %llu bitmap state wrong after trims\n",
-                                (unsigned long long)Lcn);
-                        return 1;
-                    }
-                    StillUsed += InCurrent;
-                }
-            }
-            printf("  removed all %lu spilled entries: DataSize tracked, tail trimmed\n"
-                   "  (%lu of %lu original clusters still back the base entries, rest freed)\n",
-                   (unsigned long)EntryCount, (unsigned long)StillUsed, (unsigned long)OrigClusters);
-        }
-        printf("  PASS: removal path\n");
-    }
-
-    /* === Phase 3: full-delete cluster free (NtfsFreeAttributeListClusters) === */
-    printf("\n=== Phase 3: NtfsFreeAttributeListClusters (record-delete path) ===\n");
-    if (ResetImage(&Vcb, imgpath) != STATUS_SUCCESS) {
-        fprintf(stderr, "ResetImage failed\n");
-        return 1;
-    }
-    if (BuildManyLinks(&Vcb, FR))
-        return 1;
-    ListAttr = FindListAttr(FR);
-    if (!ListAttr || !ListAttr->IsNonResident) {
-        fprintf(stderr, "  FAIL: expected non-resident list on rebuild\n");
-        return 1;
-    }
-    RunCount = GetListRuns(ListAttr, RunLcns, RunCounts, 16);
-
-    Status = NtfsFreeAttributeListClusters(&Vcb, FR);
-    if (!NT_SUCCESS(Status)) {
-        fprintf(stderr, "  FAIL: NtfsFreeAttributeListClusters 0x%x\n", (unsigned)Status);
-        return 1;
-    }
-    for (i = 0; i < RunCount; i++) {
         ULONGLONG c;
-        for (c = 0; c < RunCounts[i]; c++) {
-            if (BitmapBit(&Vcb, RunLcns[i] + c) != 0) {
-                fprintf(stderr, "  FAIL: LCN %llu still marked after free\n",
-                        (unsigned long long)(RunLcns[i] + c));
-                return 1;
+        for (c = 0; c < RunCounts[i]; c++)
+            CHECK(BitmapBit(RunLcns[i] + c) == 1, "list cluster LCN %llu not marked in $Bitmap",
+                  (unsigned long long)(RunLcns[i] + c));
+    }
+
+    /* === Phase 3: round trip === */
+    CheckListRoundTrip(FR, LINK_COUNT);
+    CHECK(NtfsFixtureDismount(&Fix) == STATUS_SUCCESS, "dismount");
+    CHECK(NtfsFixtureCheck(&Fix, "40 names") == 0, "volume consistent with 40 names");
+    CHECK(NtfsFixtureMount(&Fix) == STATUS_SUCCESS, "remount");
+    Vcb = Fix.Vcb;
+    if (g_fail)
+        return 1;
+
+    /* === Phase 4: removals === */
+    for (i = LINK_COUNT - 1; i >= LINK_COUNT / 2; i--)
+    {
+        ULONGLONG Before, After;
+
+        Status = ReadFileRecord(Vcb, BaseMft, FR);
+        ListAttr = NT_SUCCESS(Status) ? FindListAttr(FR) : NULL;
+        Before = ListAttr ? (ListAttr->IsNonResident ? (ULONGLONG)ListAttr->NonResident.DataSize
+                                                     : ListAttr->Resident.ValueLength) : 0;
+        Status = HlDeleteName(&Fix, "", Names[i]);
+        CHECK(NT_SUCCESS(Status), "unlink '%s' 0x%x", Names[i], (unsigned)Status);
+        Status = ReadFileRecord(Vcb, BaseMft, FR);
+        ListAttr = NT_SUCCESS(Status) ? FindListAttr(FR) : NULL;
+        CHECK(ListAttr != NULL, "list still describes the file after unlink %d", i);
+        if (ListAttr == NULL)
+            break;
+        After = ListAttr->IsNonResident ? (ULONGLONG)ListAttr->NonResident.DataSize
+                                        : ListAttr->Resident.ValueLength;
+        CHECK(After < Before, "list shrank after unlinking '%s' (%llu -> %llu)", Names[i],
+              (unsigned long long)Before, (unsigned long long)After);
+        if (ListAttr->IsNonResident)
+            CHECK((ULONGLONG)ListAttr->NonResident.AllocatedSize ==
+                      ROUND_UP(ListAttr->NonResident.DataSize, Vcb->NtfsInfo.BytesPerCluster),
+                  "tail clusters trimmed (Allocated=%llu DataSize=%llu)",
+                  (unsigned long long)ListAttr->NonResident.AllocatedSize,
+                  (unsigned long long)ListAttr->NonResident.DataSize);
+        CHECK(HlCountNames(&Fix, BaseMft, Names[i]) == (ULONG)i, "%d names left", i);
+    }
+    /* Freed list clusters are back in $Bitmap. */
+    {
+        ULONGLONG CurLcns[32], CurCounts[32];
+        int CurRuns = (ListAttr && ListAttr->IsNonResident) ? GetListRuns(ListAttr, CurLcns, CurCounts, 32) : 0;
+        int r, j;
+        for (r = 0; r < RunCount; r++)
+        {
+            ULONGLONG c;
+            for (c = 0; c < RunCounts[r]; c++)
+            {
+                ULONGLONG Lcn = RunLcns[r] + c, d;
+                int InCurrent = 0;
+                for (j = 0; j < CurRuns && !InCurrent; j++)
+                    for (d = 0; d < CurCounts[j]; d++)
+                        if (CurLcns[j] + d == Lcn) { InCurrent = 1; break; }
+                if (!InCurrent)
+                    CHECK(BitmapBit(Lcn) == 0, "LCN %llu still in use after the list shrank",
+                          (unsigned long long)Lcn);
             }
         }
     }
-    /* Idempotence: a second call must not double-free (runlist neutralized). */
-    Status = NtfsFreeAttributeListClusters(&Vcb, FR);
-    if (!NT_SUCCESS(Status)) {
-        fprintf(stderr, "  FAIL: second NtfsFreeAttributeListClusters 0x%x\n", (unsigned)Status);
+    CHECK(NtfsFixtureDismount(&Fix) == STATUS_SUCCESS, "dismount");
+    CHECK(NtfsFixtureCheck(&Fix, "after unlinks") == 0, "volume consistent after unlinks");
+    CHECK(NtfsFixtureMount(&Fix) == STATUS_SUCCESS, "remount");
+    Vcb = Fix.Vcb;
+
+    /* === Phase 5: full delete === */
+    for (i = 0; i < LINK_COUNT / 2; i++)
+    {
+        Status = HlDeleteName(&Fix, "", Names[i]);
+        CHECK(NT_SUCCESS(Status), "delete '%s' 0x%x", Names[i], (unsigned)Status);
+    }
+    {
+        USHORT Flags = 0;
+        HlLinkCount(&Fix, BaseMft, &Flags);
+        CHECK(!(Flags & HL_FRH_IN_USE), "record freed after the last name");
+    }
+    for (i = 0; i < RunCount; i++)
+    {
+        ULONGLONG c;
+        for (c = 0; c < RunCounts[i]; c++)
+            CHECK(BitmapBit(RunLcns[i] + c) == 0, "LCN %llu still marked after the file went",
+                  (unsigned long long)(RunLcns[i] + c));
+    }
+    CHECK(NtfsFixtureDismount(&Fix) == STATUS_SUCCESS, "dismount");
+    CHECK(NtfsFixtureCheck(&Fix, "after delete") == 0, "volume consistent after delete");
+    NtfsFixtureDetach(&Fix);
+    free(FR);
+
+    if (g_fail)
+    {
+        printf("%d check(s) FAILED\n", g_fail);
         return 1;
     }
-    printf("  all list clusters freed; repeat call is a safe no-op\n");
-    printf("  PASS: full-delete cluster free\n");
-
-    if (g_disk_fd >= 0) close(g_disk_fd);
-
-    printf("\n========================================\n");
-    if (failures == 0) {
-        printf("All non-resident $ATTRIBUTE_LIST tests PASSED\n");
-        return 0;
-    }
-    printf("%d test(s) FAILED\n", failures);
-    return 1;
+    printf("All non-resident $ATTRIBUTE_LIST tests PASSED\n");
+    return 0;
 }
